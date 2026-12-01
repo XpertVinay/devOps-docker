@@ -539,10 +539,18 @@ export class ProjectDiscoveryService {
           ) {
             nextProdPort = allocatePort(null, this.config.prodBasePort, usedProdPorts, true);
           }
+          let nextPreprodPort = existing.preprod_port;
+          if (
+            caddyManaged &&
+            (nextPreprodPort < this.config.preprodBasePort ||
+              nextPreprodPort > this.config.preprodBasePort + 19)
+          ) {
+            nextPreprodPort = allocatePort(null, this.config.preprodBasePort, usedPreprodPorts, true);
+          }
           this.db
             .prepare(
               `UPDATE projects
-               SET name = ?, prod_port = ?, container_port = ?, healthcheck_path = ?, smoke_cmd = COALESCE(?, smoke_cmd),
+               SET name = ?, prod_port = ?, preprod_port = ?, container_port = ?, healthcheck_path = ?, smoke_cmd = COALESCE(?, smoke_cmd),
                    env_json = ?, source = ?, config_path = ?, detected_files_json = ?, auto_detected = 1,
                    build_context = ?, build_dockerfile = ?, build_args_json = ?, default_image = ?,
                    updated_at = datetime('now')
@@ -551,6 +559,7 @@ export class ProjectDiscoveryService {
             .run(
               proj.name,
               nextProdPort,
+              nextPreprodPort,
               proj.containerPort,
               proj.healthcheckPath,
               proj.smokeCmd,
