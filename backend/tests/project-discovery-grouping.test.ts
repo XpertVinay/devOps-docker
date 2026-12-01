@@ -280,6 +280,22 @@ describe('Auto Project Discovery & Initial Project Name Container Grouping', () 
           NetworkSettings: { Networks: {} },
         },
         {
+          Id: 'dddd444444444444',
+          Names: ['/rag-pipe-rag-worker-1'],
+          Image: 'rag-pipe-rag-worker',
+          ImageID: 'sha256:worker',
+          State: 'running',
+          Status: 'Up 1 hour',
+          Created: 1700000000,
+          Ports: [{ PrivatePort: 8000, Type: 'tcp' }],
+          Labels: {
+            'com.docker.compose.project': 'rag-pipe',
+            'com.docker.compose.service': 'rag-worker',
+          },
+          Mounts: [],
+          NetworkSettings: { Networks: {} },
+        },
+        {
           Id: 'bbbb222222222222',
           Names: ['/rag-pipe_api_1'],
           Image: 'rag-pipe-api:local',
@@ -290,6 +306,7 @@ describe('Auto Project Discovery & Initial Project Name Container Grouping', () 
           Ports: [{ PrivatePort: 8000, PublicPort: 8087, Type: 'tcp' }],
           Labels: {
             'com.docker.compose.project': 'rag-pipe',
+            'com.docker.compose.service': 'api',
             'com.docker.compose.project.working_dir': '/host-only/rag-pipe',
           },
           Mounts: [],

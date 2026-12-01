@@ -30,18 +30,25 @@ export interface DiscoveredProject {
 }
 
 const INFRA_IMAGE_PATTERN = /^(mysql|postgres|mariadb|redis|mongo|memcached|rabbitmq|phpmyadmin|adminer|mailhog|minio|qdrant|chromadb|weaviate|milvus|elasticsearch|opensearch)(:|$|\/)/i;
+const PRIMARY_ROLE_PATTERN = /(^|[-_])(web|app|api|server|backend|frontend)([-_]|$)/i;
+const WORKER_ROLE_PATTERN = /(^|[-_])(worker|celery|beat|scheduler|cron|queue|migrator)([-_]|$)/i;
+
+function containerRoleScore(c: Docker.ContainerInfo): number {
+  if (INFRA_IMAGE_PATTERN.test(c.Image || '')) return -10;
+  const service = c.Labels?.['com.docker.compose.service'] || '';
+  const name = (c.Names?.[0] || '').replace(/^\//, '');
+  const labelText = `${service} ${name} ${c.Image || ''}`;
+  const hasPort = (c.Ports || []).some((p) => p.PrivatePort) ? 4 : 0;
+  const isPrimary = PRIMARY_ROLE_PATTERN.test(labelText) ? 2 : 0;
+  const isWorker = WORKER_ROLE_PATTERN.test(labelText) ? -1 : 0;
+  return hasPort + isPrimary + isWorker;
+}
 
 function pickPrimaryDockerContainer(
   containers: Docker.ContainerInfo[],
 ): Docker.ContainerInfo | undefined {
-  const nonInfraWithPort = containers.find(
-    (c) => (c.Ports || []).some((p) => p.PrivatePort) && !INFRA_IMAGE_PATTERN.test(c.Image || ''),
-  );
-  if (nonInfraWithPort) return nonInfraWithPort;
-  const withPort = containers.find((c) => (c.Ports || []).some((p) => p.PrivatePort));
-  if (withPort) return withPort;
-  const nonInfra = containers.find((c) => !INFRA_IMAGE_PATTERN.test(c.Image || ''));
-  return nonInfra || containers[0];
+  if (containers.length === 0) return undefined;
+  return [...containers].sort((a, b) => containerRoleScore(b) - containerRoleScore(a))[0];
 }
 
 export function extractProjectGroup(
