@@ -1,0 +1,15 @@
+{
+	admin 0.0.0.0:2019
+}
+
+:80 {
+	handle /api/* {
+		reverse_proxy control-plane:3001 {
+			flush_interval -1
+		}
+	}
+
+	handle {
+		reverse_proxy control-plane:3001
+	}
+}

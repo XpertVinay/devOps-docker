@@ -1,0 +1,415 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Duplex, PassThrough } from 'node:stream';
+import { afterEach, describe, expect, it } from 'vitest';
+import type Docker from 'dockerode';
+import { buildApp, type AppContext } from '../src/app.js';
+import { buildCanonicalHmacPayload, computeHmacSignature } from '../src/auth/hmac.js';
+import type { CaddyAdminClient, ProxyRouteTarget } from '../src/deploy/caddy-admin.js';
+import { defaultProbeRunner } from '../src/deploy/deployment-engine.js';
+
+function extractCookie(setCookie: string | string[] | undefined, name: string): string {
+  const list = Array.isArray(setCookie) ? setCookie : setCookie ? [setCookie] : [];
+  const found = list.find((c) => c.startsWith(`${name}=`));
+  if (!found) throw new Error(`Cookie ${name} not found`);
+  return found.split(';')[0];
+}
+
+class MockCaddyClient implements CaddyAdminClient {
+  public routes = new Map<string, ProxyRouteTarget>();
+  public history: ProxyRouteTarget[] = [];
+
+  async upsertRoute(target: ProxyRouteTarget): Promise<void> {
+    this.routes.set(target.routeId, target);
+    this.history.push(target);
+  }
+  async removeRoute(routeId: string): Promise<void> {
+    this.routes.delete(routeId);
+  }
+}
+
+function createMockDocker(createdConfigs: Array<Record<string, unknown>> = []): Docker {
+  const containers = new Map<
+    string,
+    { id: string; name: string; image: string; running: boolean; labels: Record<string, string> }
+  >();
+
+  return {
+    listNetworks: async () => [{ Name: 'apps_proxy_net' }],
+    createNetwork: async () => ({}),
+    getImage: () => ({ inspect: async () => ({ Id: 'sha256:mockimg' }) }),
+    createContainer: async (opts: {
+      name?: string;
+      Image: string;
+      Labels?: Record<string, string>;
+      HostConfig?: Record<string, unknown>;
+    }) => {
+      createdConfigs.push(opts);
+      const id = `cid_${crypto.randomBytes(6).toString('hex')}`;
+      const name = opts.name || id;
+      containers.set(id, {
+        id,
+        name,
+        image: opts.Image,
+        running: false,
+        labels: opts.Labels || {},
+      });
+      return {
+        id,
+        start: async () => {
+          const c = containers.get(id)!;
+          c.running = true;
+        },
+        wait: async () => ({ StatusCode: 0 }),
+        logs: async () => Buffer.from('smoke test passed\n'),
+        remove: async () => {
+          containers.delete(id);
+        },
+      };
+    },
+    getContainer: (idOrName: string) => {
+      const found =
+        containers.get(idOrName) ||
+        Array.from(containers.values()).find((c) => c.name === idOrName);
+      return {
+        inspect: async () => {
+          if (!found) throw new Error('404 no such container');
+          return {
+            Id: found.id,
+            Name: `/${found.name}`,
+            Config: { Image: found.image, Tty: true },
+            State: { Running: found.running, Status: found.running ? 'running' : 'exited', ExitCode: 0 },
+          };
+        },
+        start: async () => {
+          if (found) found.running = true;
+        },
+        logs: async () => {
+          const s = new PassThrough();
+          setTimeout(() => s.end(), 10);
+          return s;
+        },
+        remove: async () => {
+          if (found) containers.delete(found.id);
+        },
+      };
+    },
+  } as unknown as Docker;
+}
+
+describe('Zero-Downtime Preprod -> Approval -> Prod & Quick Rollback + TCP/SSE', () => {
+  let ctx: AppContext;
+
+  afterEach(async () => {
+    if (ctx) await ctx.shutdown();
+  });
+
+  it('provisions preprod, streams SSE events, promotes on approval, and performs 1-click rollback', async () => {
+    const caddy = new MockCaddyClient();
+    const createdConfigs: Array<{ HostConfig?: Record<string, unknown> }> = [];
+    const docker = createMockDocker(createdConfigs);
+
+    ctx = await buildApp({
+      config: {
+        nodeEnv: 'test',
+        dbPath: ':memory:',
+        bootstrapAdminEmail: 'admin@test.local',
+        bootstrapAdminPassword: 'SuperStrongPassword!1',
+        caddyAdminUrl: 'http://caddy:2019',
+        preprodSoakSeconds: 0,
+        tcpTriggerEnabled: false,
+      },
+      docker,
+      caddy,
+      probeRunner: {
+        probeHttp: async () => ({ ok: true, status: 200, body: 'OK' }),
+      },
+      startBackgroundWorkers: false,
+    });
+
+    const loginRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: 'admin@test.local', password: 'SuperStrongPassword!1' },
+    });
+    const adminCookie = extractCookie(loginRes.headers['set-cookie'], 'dli_access');
+
+    // Register Blue/Green Project
+    const projRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/projects',
+      headers: { cookie: adminCookie },
+      payload: {
+        slug: 'crm-web',
+        name: 'CRM Web',
+        prodPort: 8080,
+        preprodPort: 9080,
+        containerPort: 80,
+        healthcheckPath: '/health',
+        smokeCmd: 'echo smoke ok',
+      },
+    });
+    expect(projRes.statusCode).toBe(201);
+    const { id: projectId } = projRes.json() as { id: string };
+
+    // Create CI Token
+    const tokRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/tokens',
+      headers: { cookie: adminCookie },
+      payload: { name: 'ci', scopes: ['deploy:trigger', 'deploy:read'] },
+    });
+    const { token } = tokRes.json() as { token: { id: string; secret: string } };
+
+    // 1. Trigger Deployment #1 (v1) via HMAC HTTPS
+    const body1 = JSON.stringify({ projectSlug: 'crm-web', imageRef: 'crm:v1', gitSha: 'sha111' });
+    const ts1 = String(Math.floor(Date.now() / 1000));
+    const nonce1 = crypto.randomBytes(16).toString('hex');
+    const sig1 = computeHmacSignature(
+      token.secret,
+      buildCanonicalHmacPayload('POST', '/api/v1/deployments', ts1, nonce1, body1),
+    );
+
+    const trigger1 = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/deployments',
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key-id': token.id,
+        'x-timestamp': ts1,
+        'x-nonce': nonce1,
+        'x-signature': sig1,
+      },
+      payload: body1,
+    });
+    expect(trigger1.statusCode).toBe(202);
+    const { deploymentId: dep1Id } = trigger1.json() as { deploymentId: string };
+
+    // Wait for Preprod pipeline to reach awaiting_approval
+    await new Promise((r) => setTimeout(r, 150));
+    const dep1Check = ctx.engine.getDeployment(dep1Id)!;
+    expect(dep1Check.status).toBe('awaiting_approval');
+    expect(dep1Check.target_slot).toBe('blue');
+    expect(createdConfigs[0]?.HostConfig?.PortBindings).toBeUndefined();
+    expect(caddy.routes.get('dli_crm-web_preprod')?.upstreamHost).toBe('dli-crm-web-blue');
+
+    // Approve & Promote v1 -> Blue becomes Active Prod
+    const approve1 = await ctx.app.inject({
+      method: 'POST',
+      url: `/api/v1/deployments/${dep1Id}/approve`,
+      headers: { cookie: adminCookie },
+      payload: {},
+    });
+    expect(approve1.statusCode).toBe(200);
+    expect(caddy.routes.get('dli_crm-web_prod')?.upstreamHost).toBe('dli-crm-web-blue');
+
+    // 2. Trigger Deployment #2 (v2) over authenticated TCP Trigger Server
+    const ts2 = String(Math.floor(Date.now() / 1000));
+    const nonce2 = crypto.randomBytes(16).toString('hex');
+    const canonicalTcpBody = JSON.stringify({
+      action: 'deploy',
+      projectSlug: 'crm-web',
+      imageRef: 'crm:v2',
+      gitSha: 'sha222',
+      smokeCmd: null,
+    });
+    const sig2 = computeHmacSignature(
+      token.secret,
+      buildCanonicalHmacPayload('TCP', '/tcp/v1/deployments', ts2, nonce2, canonicalTcpBody),
+    );
+
+    const tcpMessages = await new Promise<Array<Record<string, unknown>>>((resolve, reject) => {
+      const clientToServer = new PassThrough();
+      const serverToClient = new PassThrough();
+      const serverSideDuplex = new Duplex({
+        read() {},
+        write(chunk, _enc, cb) {
+          serverToClient.write(chunk, cb);
+        },
+      });
+      clientToServer.on('data', (chunk) => serverSideDuplex.push(chunk));
+      clientToServer.on('end', () => serverSideDuplex.push(null));
+
+      ctx.tcpServer.handleConnection(serverSideDuplex, '10.0.0.5');
+
+      const msgs: Array<Record<string, unknown>> = [];
+      let buf = '';
+      serverToClient.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        const lines = buf.split('\n');
+        buf = lines.pop() ?? '';
+        for (const l of lines) {
+          if (!l.trim()) continue;
+          const parsed = JSON.parse(l) as Record<string, unknown>;
+          msgs.push(parsed);
+          if (parsed.eventType === 'deployment.awaiting_approval') {
+            clientToServer.end();
+            resolve(msgs);
+          }
+        }
+      });
+      serverToClient.on('error', reject);
+
+      clientToServer.write(
+        JSON.stringify({
+          apiKeyId: token.id,
+          timestamp: ts2,
+          nonce: nonce2,
+          signature: sig2,
+          action: 'deploy',
+          projectSlug: 'crm-web',
+          imageRef: 'crm:v2',
+          gitSha: 'sha222',
+        }) + '\n',
+      );
+    });
+
+    const acceptedFrame = tcpMessages.find((m) => m.type === 'accepted');
+    expect(acceptedFrame).toBeDefined();
+    const dep2Id = String(acceptedFrame!.deploymentId);
+    expect(tcpMessages.some((m) => m.eventType === 'preprod.healthcheck')).toBe(true);
+    expect(tcpMessages.some((m) => m.eventType === 'deployment.awaiting_approval')).toBe(true);
+
+    // Approve & Promote v2 -> Green becomes Active Prod, Blue remains Warm Rollback
+    const approve2 = await ctx.app.inject({
+      method: 'POST',
+      url: `/api/v1/deployments/${dep2Id}/approve`,
+      headers: { cookie: adminCookie },
+      payload: {},
+    });
+    expect(approve2.statusCode).toBe(200);
+    expect(caddy.routes.get('dli_crm-web_prod')?.upstreamHost).toBe('dli-crm-web-green');
+
+    // 3. Instant 1-Click Rollback -> Prod switches back atomically to Blue (v1)
+    const rollbackRes = await ctx.app.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/rollback`,
+      headers: { cookie: adminCookie },
+      payload: { reason: 'Regression detected in prod' },
+    });
+    expect(rollbackRes.statusCode).toBe(200);
+    expect(caddy.routes.get('dli_crm-web_prod')?.upstreamHost).toBe('dli-crm-web-blue');
+    expect(ctx.engine.getDeployment(dep2Id)!.status).toBe('rolled_back');
+
+    // Verify SSE event history replay contains all lifecycle stages
+    const events = ctx.engine.getEventsSince(dep2Id, 0);
+    const eventNames = events.map((e) => e.eventType);
+    expect(eventNames).toContain('deployment.queued');
+    expect(eventNames).toContain('preprod.healthcheck');
+    expect(eventNames).toContain('deployment.awaiting_approval');
+    expect(eventNames).toContain('prod.healthy');
+    expect(eventNames).toContain('deployment.rolled_back');
+  });
+
+  it('rejects HTTP 200 responses that contain PHP/runtime Fatal errors during preprod health probing', async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(
+        'Fatal error: Uncaught Error: Failed opening required \'/var/www/html/public/../vendor/autoload.php\'',
+        { status: 200 },
+      )) as typeof fetch;
+
+    try {
+      const probe = await defaultProbeRunner.probeHttp('http://preprod.local/up');
+      expect(probe.ok).toBe(false);
+      expect(probe.error).toContain('Runtime fatal error in HTTP 200 response');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('builds image from project docker-compose build config before starting preprod', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dli-build-'));
+    const appDir = path.join(tmpRoot, 'my-compose-app');
+    fs.mkdirSync(appDir);
+    fs.writeFileSync(path.join(appDir, 'Dockerfile'), 'FROM nginx:alpine\nEXPOSE 80\n');
+    fs.writeFileSync(
+      path.join(appDir, 'docker-compose.yml'),
+      `services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8085:80"
+`,
+    );
+
+    const buildCalls: Array<{ tag: string; dockerfile: string }> = [];
+    const mockDocker = createMockDocker() as unknown as Record<string, unknown>;
+    mockDocker.buildImage = async (
+      stream: NodeJS.ReadableStream,
+      opts: { t: string; dockerfile: string },
+    ) => {
+      // Drain tar stream
+      for await (const _chunk of stream) {
+        // consumed
+      }
+      buildCalls.push({ tag: opts.t, dockerfile: opts.dockerfile });
+      const s = new PassThrough();
+      s.end(JSON.stringify({ stream: 'Step 1/2 : FROM nginx:alpine\n' }) + '\n');
+      return s;
+    };
+    mockDocker.modem = {
+      followProgress: (
+        stream: NodeJS.ReadableStream,
+        onFinished: (err: Error | null) => void,
+        onProgress?: (ev: Record<string, unknown>) => void,
+      ) => {
+        stream.on('data', (chunk) => {
+          for (const line of chunk.toString('utf8').split('\n')) {
+            if (line.trim() && onProgress) onProgress(JSON.parse(line));
+          }
+        });
+        stream.on('end', () => onFinished(null));
+      },
+    };
+
+    const caddy = new MockCaddyClient();
+    ctx = await buildApp({
+      config: {
+        nodeEnv: 'test',
+        dbPath: ':memory:',
+        projectsRoot: tmpRoot,
+        bootstrapAdminEmail: 'admin@test.local',
+        bootstrapAdminPassword: 'SuperStrongPassword!1',
+        caddyAdminUrl: 'http://caddy:2019',
+        preprodSoakSeconds: 0,
+        tcpTriggerEnabled: false,
+      },
+      docker: mockDocker as unknown as Docker,
+      caddy,
+      probeRunner: {
+        probeHttp: async () => ({ ok: true, status: 200, body: 'OK' }),
+      },
+      startBackgroundWorkers: false,
+    });
+
+    try {
+      await ctx.discovery.syncProjects();
+      const dep = await ctx.engine.triggerDeployment({
+        projectSlug: 'my-compose-app',
+        imageRef: 'my-compose-app:preprod',
+        buildFromWorkspace: true,
+        triggeredBy: 'user:admin@test.local',
+        triggerChannel: 'ui',
+      });
+
+      await new Promise((r) => setTimeout(r, 200));
+
+      expect(buildCalls).toEqual([{ tag: 'my-compose-app:preprod', dockerfile: 'Dockerfile' }]);
+      const updated = ctx.engine.getDeployment(dep.id)!;
+      expect(updated.status).toBe('awaiting_approval');
+      const rawEvents = ctx.engine.getEventsSince(dep.id, 0);
+      const events = rawEvents.map((e) => e.eventType);
+      expect(events).toContain('preprod.building');
+      const buildEvents = rawEvents.filter((e) => e.eventType === 'preprod.building');
+      expect(buildEvents.every((e) => !('line' in (e.payload as Record<string, unknown>)))).toBe(true);
+      expect(buildEvents.some((e) => (e.payload as Record<string, unknown>).status === 'succeeded')).toBe(true);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});

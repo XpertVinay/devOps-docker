@@ -1,0 +1,39 @@
+# Dependencies
+node_modules/
+
+# Build artifacts & TypeScript incremental cache
+dist/
+build/
+*.tsbuildinfo
+
+# Environment variables & TLS/crypto secrets (keep .env.example)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+certs/
+
+# Local SQLite database & runtime data
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Logs & test coverage
+logs/
+*.log
+npm-debug.log*
+coverage/
+.vitest/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

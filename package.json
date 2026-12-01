@@ -1,0 +1,21 @@
+{
+  "name": "docker-logging-infra",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Production-ready Docker Desktop web clone with unified/separate log monitoring, RBAC + HMAC CI/CD auth, SSE feedback, and zero-downtime Blue/Green preprod-to-prod promotion.",
+  "workspaces": [
+    "backend",
+    "frontend"
+  ],
+  "scripts": {
+    "dev": "concurrently -n api,web -c cyan,magenta \"npm --workspace=backend run dev\" \"npm --workspace=frontend run dev\"",
+    "dev:backend": "npm --workspace=backend run dev",
+    "dev:frontend": "npm --workspace=frontend run dev",
+    "build": "npm --workspace=frontend run build && npm --workspace=backend run build",
+    "typecheck": "npm --workspace=backend run typecheck && npm --workspace=frontend run typecheck",
+    "test": "npm --workspace=backend run test"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}

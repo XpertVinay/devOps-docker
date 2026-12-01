@@ -1,0 +1,1028 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import tar from 'tar-stream';
+import type Docker from 'dockerode';
+import type { AppConfig } from '../config.js';
+import type { DbInstance } from '../db/schema.js';
+import { writeAuditLog } from '../db/schema.js';
+import type { CrashWatcher } from '../docker/crash-watcher.js';
+import type { LogManager } from '../docker/log-manager.js';
+import type { ProjectDiscoveryService } from '../docker/project-discovery.js';
+import type { CaddyAdminClient } from './caddy-admin.js';
+
+export type DeploymentStatus =
+  | 'queued'
+  | 'building'
+  | 'preprod_starting'
+  | 'validating'
+  | 'awaiting_approval'
+  | 'promoting'
+  | 'deployed'
+  | 'rolled_back'
+  | 'rejected'
+  | 'failed';
+
+export interface ProjectRow {
+  id: string;
+  slug: string;
+  name: string;
+  prod_domain: string | null;
+  preprod_domain: string | null;
+  prod_port: number;
+  preprod_port: number;
+  container_port: number;
+  healthcheck_path: string;
+  smoke_cmd: string | null;
+  env_json: string;
+  volumes_json: string;
+  network_name: string;
+  active_slot: 'blue' | 'green' | null;
+  warm_slot: 'blue' | 'green' | null;
+  active_deployment_id: string | null;
+  warm_deployment_id: string | null;
+  build_context?: string | null;
+  build_dockerfile?: string | null;
+  build_args_json?: string;
+}
+
+export interface DeploymentRow {
+  id: string;
+  project_id: string;
+  image_ref: string;
+  git_sha: string | null;
+  triggered_by: string;
+  trigger_channel: 'https' | 'tcp' | 'ui';
+  status: DeploymentStatus;
+  target_slot: 'blue' | 'green';
+  preprod_container_id: string | null;
+  preprod_container_name: string | null;
+  prod_container_id: string | null;
+  previous_container_id: string | null;
+  preview_url: string | null;
+  health_summary_json: string | null;
+  test_summary_json: string | null;
+  error_message: string | null;
+  approved_by: string | null;
+  approved_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DeploymentEventMessage {
+  id: number;
+  deploymentId: string;
+  eventType: string;
+  payload: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface ProbeRunner {
+  probeHttp(url: string, timeoutMs?: number): Promise<{ ok: boolean; status?: number; body?: string; error?: string }>;
+}
+
+const FATAL_BODY_PATTERN =
+  /(Fatal error:|Uncaught Error:|Parse error:|Failed opening required|syntax error,|Traceback \(most recent call last\)|Application error:|ECONNREFUSED)/i;
+
+export const defaultProbeRunner: ProbeRunner = {
+  async probeHttp(url: string, timeoutMs = 4000) {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+      const text = (await res.text()).slice(0, 1000);
+      if (FATAL_BODY_PATTERN.test(text)) {
+        const snippet = text.replace(/\s+/g, ' ').trim().slice(0, 220);
+        return {
+          ok: false,
+          status: res.status,
+          body: text,
+          error: `Runtime fatal error in HTTP ${res.status} response: ${snippet}`,
+        };
+      }
+      return { ok: res.ok, status: res.status, body: text };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Probe failed' };
+    }
+  },
+};
+
+export class DeploymentEngine extends EventEmitter {
+  private insertEventStmt;
+
+  constructor(
+    private db: DbInstance,
+    private docker: Docker,
+    private caddy: CaddyAdminClient,
+    private logManager: LogManager,
+    private crashWatcher: CrashWatcher,
+    private config: AppConfig,
+    private probeRunner: ProbeRunner = defaultProbeRunner,
+    private discovery?: ProjectDiscoveryService,
+  ) {
+    super();
+    this.setMaxListeners(200);
+    this.insertEventStmt = this.db.prepare(
+      `INSERT INTO deployment_events (deployment_id, event_type, payload_json, created_at)
+       VALUES (?, ?, ?, ?)`,
+    );
+  }
+
+  private emitDeploymentEvent(
+    deploymentId: string,
+    eventType: string,
+    payload: Record<string, unknown>,
+  ): DeploymentEventMessage {
+    const createdAt = new Date().toISOString();
+    const info = this.insertEventStmt.run(
+      deploymentId,
+      eventType,
+      JSON.stringify(payload),
+      createdAt,
+    );
+    const msg: DeploymentEventMessage = {
+      id: Number(info.lastInsertRowid),
+      deploymentId,
+      eventType,
+      payload,
+      createdAt,
+    };
+    this.emit(`deployment:${deploymentId}`, msg);
+    this.emit('deployment:*', msg);
+    return msg;
+  }
+
+  getEventsSince(deploymentId: string, lastEventId = 0): DeploymentEventMessage[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, deployment_id, event_type, payload_json, created_at
+         FROM deployment_events
+         WHERE deployment_id = ? AND id > ?
+         ORDER BY id ASC`,
+      )
+      .all(deploymentId, lastEventId) as Array<{
+      id: number;
+      deployment_id: string;
+      event_type: string;
+      payload_json: string;
+      created_at: string;
+    }>;
+
+    return rows.map((r) => ({
+      id: r.id,
+      deploymentId: r.deployment_id,
+      eventType: r.event_type,
+      payload: JSON.parse(r.payload_json),
+      createdAt: r.created_at,
+    }));
+  }
+
+  getDeployment(deploymentId: string): DeploymentRow | undefined {
+    return this.db
+      .prepare(`SELECT * FROM deployments WHERE id = ?`)
+      .get(deploymentId) as DeploymentRow | undefined;
+  }
+
+  getProjectBySlug(slug: string): ProjectRow | undefined {
+    return this.db
+      .prepare(`SELECT * FROM projects WHERE slug = ?`)
+      .get(slug) as ProjectRow | undefined;
+  }
+
+  async triggerDeployment(params: {
+    projectSlug: string;
+    imageRef: string;
+    gitSha?: string;
+    smokeCmd?: string;
+    buildFromWorkspace?: boolean;
+    triggeredBy: string;
+    triggerChannel: 'https' | 'tcp' | 'ui';
+    ip?: string;
+  }): Promise<DeploymentRow> {
+    let project = this.getProjectBySlug(params.projectSlug);
+    if (!project && this.discovery) {
+      await this.discovery.syncProjects();
+      project = this.getProjectBySlug(params.projectSlug);
+    }
+    if (!project) {
+      throw new Error(`Project '${params.projectSlug}' not found`);
+    }
+
+    const activePending = this.db
+      .prepare(
+        `SELECT id FROM deployments WHERE project_id = ? AND status IN ('queued', 'building', 'preprod_starting', 'validating', 'promoting')`,
+      )
+      .get(project.id) as { id: string } | undefined;
+    if (activePending) {
+      throw new Error(`Another deployment (${activePending.id}) is currently in progress for '${project.slug}'`);
+    }
+
+    const targetSlot: 'blue' | 'green' = project.active_slot === 'blue' ? 'green' : 'blue';
+    const deploymentId = crypto.randomUUID();
+    const preprodContainerName = `dli-${project.slug}-${targetSlot}`;
+    const previewUrl = project.preprod_domain
+      ? `http://${project.preprod_domain}`
+      : `http://${this.config.publicHost}:${project.preprod_port}`;
+
+    this.db
+      .prepare(
+        `INSERT INTO deployments
+         (id, project_id, image_ref, git_sha, triggered_by, trigger_channel, status, target_slot, preprod_container_name, preview_url)
+         VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
+      )
+      .run(
+        deploymentId,
+        project.id,
+        params.imageRef,
+        params.gitSha || null,
+        params.triggeredBy,
+        params.triggerChannel,
+        targetSlot,
+        preprodContainerName,
+        previewUrl,
+      );
+
+    writeAuditLog(this.db, {
+      actorType: params.triggerChannel === 'ui' ? 'user' : 'ci_token',
+      actorId: params.triggeredBy,
+      actorLabel: params.triggeredBy,
+      action: 'deployment.triggered',
+      target: `${project.slug}:${deploymentId}`,
+      metadata: { imageRef: params.imageRef, gitSha: params.gitSha, channel: params.triggerChannel },
+      ip: params.ip,
+    });
+
+    this.emitDeploymentEvent(deploymentId, 'deployment.queued', {
+      deploymentId,
+      projectSlug: project.slug,
+      imageRef: params.imageRef,
+      gitSha: params.gitSha || null,
+      targetSlot,
+      previewUrl,
+    });
+
+    // Execute Preprod provisioning + validation asynchronously
+    this.runPreprodPipeline(
+      deploymentId,
+      project,
+      params.imageRef,
+      params.smokeCmd || project.smoke_cmd || undefined,
+      params.buildFromWorkspace,
+    ).catch(() => {});
+
+    return this.getDeployment(deploymentId)!;
+  }
+
+  private async ensureNetwork(networkName: string): Promise<void> {
+    const nets = await this.docker.listNetworks({ filters: { name: [networkName] } });
+    if (!nets.some((n) => n.Name === networkName)) {
+      await this.docker.createNetwork({ Name: networkName, Driver: 'bridge' });
+    }
+  }
+
+  private loadDockerignorePatterns(contextDir: string): string[] {
+    const ignorePath = path.join(contextDir, '.dockerignore');
+    if (!fs.existsSync(ignorePath)) return ['.git'];
+    const lines = fs
+      .readFileSync(ignorePath, 'utf8')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('#') && !l.startsWith('!'));
+    if (!lines.includes('.git')) lines.push('.git');
+    return lines;
+  }
+
+  private isIgnoredPath(relPath: string, patterns: string[]): boolean {
+    const norm = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    for (const raw of patterns) {
+      const pat = raw.replace(/^\/+/, '').replace(/\/+$/, '');
+      if (!pat) continue;
+      if (norm === pat || norm.startsWith(`${pat}/`)) return true;
+      if (pat.includes('*')) {
+        const regex = new RegExp(
+          '^' + pat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$',
+        );
+        if (regex.test(norm) || regex.test(path.basename(norm))) return true;
+      }
+    }
+    return false;
+  }
+
+  private createTarFromContext(contextDir: string): NodeJS.ReadableStream {
+    const pack = tar.pack();
+    const patterns = this.loadDockerignorePatterns(contextDir);
+
+    const walk = (dir: string) => {
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        const rel = path.relative(contextDir, full).replace(/\\/g, '/');
+        if (this.isIgnoredPath(rel, patterns)) continue;
+
+        if (entry.isDirectory()) {
+          const stat = fs.statSync(full);
+          pack.entry({ name: `${rel}/`, type: 'directory', mode: stat.mode });
+          walk(full);
+        } else if (entry.isFile()) {
+          const stat = fs.statSync(full);
+          const content = fs.readFileSync(full);
+          pack.entry({ name: rel, size: stat.size, mode: stat.mode }, content);
+        }
+      }
+    };
+
+    setImmediate(() => {
+      try {
+        walk(contextDir);
+        pack.finalize();
+      } catch (err) {
+        pack.destroy(err instanceof Error ? err : new Error('Failed to pack build context'));
+      }
+    });
+
+    return pack as unknown as NodeJS.ReadableStream;
+  }
+
+  private async buildProjectImage(
+    deploymentId: string,
+    project: ProjectRow,
+    imageRef: string,
+  ): Promise<void> {
+    const contextDir = project.build_context;
+    if (!contextDir || !fs.existsSync(contextDir)) {
+      throw new Error(`Build context directory unavailable for '${project.slug}'`);
+    }
+
+    const dockerfile = project.build_dockerfile || 'Dockerfile';
+    const buildArgs = JSON.parse(project.build_args_json || '{}') as Record<string, string>;
+
+    this.updateStatus(deploymentId, 'building');
+    this.emitDeploymentEvent(deploymentId, 'preprod.building', {
+      imageRef,
+      contextDir,
+      dockerfile,
+      message: `Building image ${imageRef} from ${dockerfile}...`,
+    });
+
+    const tarStream = this.createTarFromContext(contextDir);
+    const stream = await this.docker.buildImage(tarStream, {
+      t: imageRef,
+      dockerfile,
+      buildargs: Object.keys(buildArgs).length > 0 ? buildArgs : undefined,
+    });
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let buildErr: string | undefined;
+        this.docker.modem.followProgress(
+          stream,
+          (err) => {
+            if (err) reject(err);
+            else if (buildErr) reject(new Error(buildErr));
+            else resolve();
+          },
+          (ev: { error?: string }) => {
+            if (ev.error) buildErr = ev.error;
+          },
+        );
+      });
+
+      this.emitDeploymentEvent(deploymentId, 'preprod.building', {
+        imageRef,
+        status: 'succeeded',
+        message: `Image ${imageRef} built successfully.`,
+      });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Image build failed';
+      this.emitDeploymentEvent(deploymentId, 'preprod.building', {
+        imageRef,
+        status: 'failed',
+        error: errMsg,
+        message: `Image build failed: ${errMsg}`,
+      });
+      throw err;
+    }
+  }
+
+  private async ensureImage(
+    deploymentId: string,
+    project: ProjectRow,
+    imageRef: string,
+    buildFromWorkspace?: boolean,
+  ): Promise<void> {
+    if (buildFromWorkspace && project.build_context && fs.existsSync(project.build_context)) {
+      await this.buildProjectImage(deploymentId, project, imageRef);
+      return;
+    }
+
+    try {
+      await this.docker.getImage(imageRef).inspect();
+      return;
+    } catch {
+      // If project has a local build context and image isn't in a remote registry, try pull first then fallback to local build
+      this.emitDeploymentEvent(deploymentId, 'preprod.pulling', {
+        imageRef,
+        message: `Pulling image ${imageRef}...`,
+      });
+      try {
+        const stream = await this.docker.pull(imageRef);
+        await new Promise<void>((resolve, reject) => {
+          this.docker.modem.followProgress(stream, (err) => {
+            if (err) reject(err);
+            else resolve();
+          });
+        });
+      } catch (pullErr) {
+        if (project.build_context && fs.existsSync(project.build_context)) {
+          await this.buildProjectImage(deploymentId, project, imageRef);
+          return;
+        }
+        throw pullErr;
+      }
+    }
+  }
+
+  private updateStatus(
+    deploymentId: string,
+    status: DeploymentStatus,
+    fields: Record<string, unknown> = {},
+  ): void {
+    const sets = ['status = ?', `updated_at = datetime('now')`];
+    const values: unknown[] = [status];
+    for (const [col, val] of Object.entries(fields)) {
+      sets.push(`${col} = ?`);
+      values.push(val);
+    }
+    values.push(deploymentId);
+    this.db.prepare(`UPDATE deployments SET ${sets.join(', ')} WHERE id = ?`).run(...values);
+  }
+
+  private async runPreprodPipeline(
+    deploymentId: string,
+    project: ProjectRow,
+    imageRef: string,
+    smokeCmd?: string,
+    buildFromWorkspace?: boolean,
+  ): Promise<void> {
+    const targetSlot: 'blue' | 'green' = project.active_slot === 'blue' ? 'green' : 'blue';
+    const containerName = `dli-${project.slug}-${targetSlot}`;
+
+    try {
+      await this.ensureNetwork(project.network_name);
+      await this.ensureImage(deploymentId, project, imageRef, buildFromWorkspace);
+
+      this.updateStatus(deploymentId, 'preprod_starting');
+      this.emitDeploymentEvent(deploymentId, 'preprod.starting', {
+        containerName,
+        targetSlot,
+        imageRef,
+      });
+
+      // Remove any stale container occupying the target slot
+      try {
+        const old = this.docker.getContainer(containerName);
+        await old.remove({ force: true });
+      } catch {
+        // Not present
+      }
+
+      const envObj = JSON.parse(project.env_json || '{}') as Record<string, string>;
+      const envList = Object.entries({
+        ...envObj,
+        DLI_ENV: 'preprod',
+        DLI_SLOT: targetSlot,
+        DLI_DEPLOYMENT_ID: deploymentId,
+      }).map(([k, v]) => `${k}=${v}`);
+
+      const binds = JSON.parse(project.volumes_json || '[]') as string[];
+      const useCaddyProxy = Boolean(this.config.caddyAdminUrl);
+
+      const container = await this.docker.createContainer({
+        name: containerName,
+        Image: imageRef,
+        Env: envList,
+        Labels: {
+          'dli.managed': 'true',
+          'dli.project': project.slug,
+          'dli.slot': targetSlot,
+          'dli.env': 'preprod',
+          'dli.deployment_id': deploymentId,
+        },
+        ExposedPorts: { [`${project.container_port}/tcp`]: {} },
+        HostConfig: {
+          Binds: binds,
+          NetworkMode: project.network_name,
+          // When Caddy manages ingress on apps_proxy_net, containers must NOT bind host ports
+          // because Caddy already owns the published 8080-8099 / 9080-9099 port ranges.
+          ...(useCaddyProxy
+            ? {}
+            : {
+                PortBindings: {
+                  [`${project.container_port}/tcp`]: [
+                    { HostPort: String(project.preprod_port) },
+                  ],
+                },
+              }),
+          RestartPolicy: { Name: 'unless-stopped' },
+        },
+      });
+
+      await container.start();
+      const containerId = container.id;
+
+      // Also connect to any existing project compose network (e.g. crm_network / <slug>_default)
+      // so dependencies like database/redis remain reachable in Preprod & Prod!
+      try {
+        const allContainers = await this.docker.listContainers({ all: true });
+        const siblingNets = new Set<string>();
+        for (const c of allContainers) {
+          const cName = (c.Names?.[0] || '').replace(/^\//, '');
+          const labels = c.Labels || {};
+          const belongsToProject =
+            labels['dli.project'] === project.slug ||
+            labels['com.docker.compose.project'] === project.slug ||
+            cName.startsWith(`${project.slug}_`) ||
+            cName.startsWith(`${project.slug.split('-')[0]}_`);
+          if (belongsToProject) {
+            for (const netName of Object.keys(c.NetworkSettings?.Networks || {})) {
+              if (netName && netName !== project.network_name && netName !== 'bridge' && netName !== 'host') {
+                siblingNets.add(netName);
+              }
+            }
+          }
+        }
+        for (const extraNet of siblingNets) {
+          await this.docker.getNetwork(extraNet).connect({ Container: containerId }).catch(() => {});
+        }
+      } catch {
+        // Non-fatal if network listing fails in mock/restricted mode
+      }
+
+      this.updateStatus(deploymentId, 'validating', {
+        preprod_container_id: containerId,
+        preprod_container_name: containerName,
+      });
+
+      await this.logManager.attachContainer(containerId, containerName);
+
+      // Register isolated Preprod route on Caddy
+      await this.caddy.upsertRoute({
+        routeId: `dli_${project.slug}_preprod`,
+        listenPort: project.preprod_port,
+        hostMatch: project.preprod_domain,
+        upstreamHost: containerName,
+        upstreamPort: project.container_port,
+        healthPath: project.healthcheck_path,
+      });
+
+      // 1. Docker HEALTHCHECK + Container Running Check
+      const healthSummary = await this.waitForContainerHealth(
+        deploymentId,
+        containerId,
+        containerName,
+        project,
+      );
+      this.emitDeploymentEvent(deploymentId, 'preprod.healthcheck', healthSummary);
+
+      if (!healthSummary.healthy) {
+        throw new Error(`Preprod healthcheck failed: ${healthSummary.reason}`);
+      }
+
+      // 2. Optional smoke/test command in ephemeral container on same network
+      let testSummary: Record<string, unknown> = {
+        executed: false,
+        passed: true,
+        output: 'No custom smoke test command configured; HTTP probe succeeded.',
+      };
+      if (smokeCmd) {
+        testSummary = await this.runSmokeContainer(
+          deploymentId,
+          imageRef,
+          smokeCmd,
+          project.network_name,
+          containerName,
+          project.container_port,
+        );
+        this.emitDeploymentEvent(deploymentId, 'preprod.testing', testSummary);
+        if (!testSummary.passed) {
+          throw new Error(`Preprod smoke test failed (exitCode=${testSummary.exitCode})`);
+        }
+      } else {
+        this.emitDeploymentEvent(deploymentId, 'preprod.testing', testSummary);
+      }
+
+      // 3. Soak check & Crash Report verification
+      if (this.config.preprodSoakSeconds > 0) {
+        await new Promise((r) => setTimeout(r, this.config.preprodSoakSeconds * 1000));
+      }
+      const crashes = this.crashWatcher.listCrashReports(20, deploymentId);
+      if (crashes.length > 0) {
+        this.emitDeploymentEvent(deploymentId, 'preprod.crash_report', {
+          crashes,
+          message: `${crashes.length} crash report(s) detected in preprod`,
+        });
+        throw new Error(`Preprod crash detected: ${crashes[0].reason}`);
+      }
+
+      this.updateStatus(deploymentId, 'awaiting_approval', {
+        health_summary_json: JSON.stringify(healthSummary),
+        test_summary_json: JSON.stringify(testSummary),
+      });
+
+      const previewUrl = project.preprod_domain
+        ? `http://${project.preprod_domain}`
+        : `http://${this.config.publicHost}:${project.preprod_port}`;
+
+      this.emitDeploymentEvent(deploymentId, 'deployment.awaiting_approval', {
+        deploymentId,
+        projectSlug: project.slug,
+        previewUrl,
+        healthSummary,
+        testSummary,
+        crashCount: 0,
+        message: 'Preprod validated cleanly. Waiting for authenticated user approval.',
+      });
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : 'Preprod deployment failed';
+      this.updateStatus(deploymentId, 'failed', { error_message: errorMessage });
+
+      // Only record a crash report if the container actually exited, OOM'd, or failed Docker HEALTHCHECK
+      const dep = this.getDeployment(deploymentId);
+      if (dep?.preprod_container_id && this.crashWatcher.listCrashReports(5, deploymentId).length === 0) {
+        try {
+          const ins = await this.docker.getContainer(dep.preprod_container_id).inspect();
+          const exitedOrUnhealthy =
+            !ins.State?.Running ||
+            ins.State?.OOMKilled ||
+            ins.State?.Health?.Status === 'unhealthy';
+          if (exitedOrUnhealthy) {
+            await this.crashWatcher.recordCrashFromContainer({
+              containerId: dep.preprod_container_id,
+              containerName,
+              exitCode: ins.State?.ExitCode ?? null,
+              oomKilled: Boolean(ins.State?.OOMKilled),
+              reason: errorMessage,
+              deploymentId,
+            });
+          }
+        } catch {
+          // Container missing
+        }
+      }
+
+      const crashReports = this.crashWatcher.listCrashReports(5, deploymentId);
+      if (crashReports.length > 0) {
+        this.emitDeploymentEvent(deploymentId, 'preprod.crash_report', {
+          crashes: crashReports,
+        });
+      }
+
+      this.emitDeploymentEvent(deploymentId, 'deployment.failed', {
+        deploymentId,
+        error: errorMessage,
+        crashReports,
+      });
+    }
+  }
+
+  private async waitForContainerHealth(
+    deploymentId: string,
+    containerId: string,
+    containerName: string,
+    project: ProjectRow,
+  ): Promise<{ healthy: boolean; status: string; reason: string; httpStatus?: number }> {
+    const deadline = Date.now() + 45_000;
+    const probeTarget = this.config.caddyAdminUrl
+      ? `http://${containerName}:${project.container_port}${project.healthcheck_path}`
+      : `http://127.0.0.1:${project.preprod_port}${project.healthcheck_path}`;
+    let lastProbeDetail = 'no response yet';
+
+    while (Date.now() < deadline) {
+      const inspect = await this.docker.getContainer(containerId).inspect();
+      if (!inspect.State?.Running) {
+        return {
+          healthy: false,
+          status: inspect.State?.Status || 'exited',
+          reason: `Container exited with code ${inspect.State?.ExitCode}`,
+        };
+      }
+
+      const dockerHealth = inspect.State?.Health?.Status;
+      if (dockerHealth === 'unhealthy') {
+        return {
+          healthy: false,
+          status: 'unhealthy',
+          reason: 'Docker HEALTHCHECK failed',
+        };
+      }
+
+      // Only allow probe to fail quickly if a runtime fatal error is returned
+      const probe = await this.probeRunner.probeHttp(probeTarget, 2500);
+      if (probe.ok && (!dockerHealth || dockerHealth === 'healthy')) {
+        return {
+          healthy: true,
+          status: 'healthy',
+          httpStatus: probe.status,
+          reason: `HTTP ${probe.status} OK on ${project.healthcheck_path}`,
+        };
+      }
+
+      lastProbeDetail = probe.error
+        ? probe.error
+        : `HTTP ${probe.status}${probe.body ? ` (${probe.body.replace(/\s+/g, ' ').slice(0, 120)})` : ''}`;
+
+      // If container returned HTTP 200 with a fatal application error (e.g. missing vendor/autoload.php),
+      // fail fast rather than waiting 45s.
+      if (probe.error && probe.error.startsWith('Runtime fatal error')) {
+        return {
+          healthy: false,
+          status: 'fatal_response',
+          httpStatus: probe.status,
+          reason: probe.error,
+        };
+      }
+
+      this.emitDeploymentEvent(deploymentId, 'preprod.healthcheck', {
+        healthy: false,
+        status: dockerHealth || 'probing',
+        reason: lastProbeDetail,
+      });
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+
+    return {
+      healthy: false,
+      status: 'timeout',
+      reason: `Timed out waiting for readiness on ${project.healthcheck_path} (${lastProbeDetail})`,
+    };
+  }
+
+  private async runSmokeContainer(
+    deploymentId: string,
+    imageRef: string,
+    smokeCmd: string,
+    networkName: string,
+    preprodContainerName: string,
+    containerPort: number,
+  ): Promise<{ executed: boolean; passed: boolean; exitCode: number; output: string }> {
+    const smokeContainer = await this.docker.createContainer({
+      Image: imageRef,
+      Cmd: ['sh', '-lc', smokeCmd],
+      Env: [
+        `PREPROD_HOST=${preprodContainerName}`,
+        `PREPROD_PORT=${containerPort}`,
+        `PREPROD_URL=http://${preprodContainerName}:${containerPort}`,
+      ],
+      Labels: {
+        'dli.managed': 'true',
+        'dli.ephemeral_smoke': 'true',
+        'dli.deployment_id': deploymentId,
+      },
+      HostConfig: {
+        NetworkMode: networkName,
+        AutoRemove: false,
+      },
+    });
+
+    try {
+      await smokeContainer.start();
+      const waitRes = (await smokeContainer.wait()) as { StatusCode: number };
+      const rawLogs = (await smokeContainer.logs({
+        stdout: true,
+        stderr: true,
+      })) as unknown as Buffer;
+      const output = Buffer.isBuffer(rawLogs) ? rawLogs.toString('utf8').slice(-2000) : String(rawLogs);
+      return {
+        executed: true,
+        passed: waitRes.StatusCode === 0,
+        exitCode: waitRes.StatusCode,
+        output,
+      };
+    } finally {
+      await smokeContainer.remove({ force: true }).catch(() => {});
+    }
+  }
+
+  async approveAndPromote(params: {
+    deploymentId: string;
+    approvedBy: string;
+    ip?: string;
+  }): Promise<DeploymentRow> {
+    const dep = this.getDeployment(params.deploymentId);
+    if (!dep) throw new Error('Deployment not found');
+    if (dep.status !== 'awaiting_approval') {
+      throw new Error(`Deployment is in '${dep.status}' state, expected 'awaiting_approval'`);
+    }
+    const project = this.db
+      .prepare(`SELECT * FROM projects WHERE id = ?`)
+      .get(dep.project_id) as ProjectRow;
+
+    if (!dep.preprod_container_id || !dep.preprod_container_name) {
+      throw new Error('Preprod container reference missing');
+    }
+
+    // Re-verify preprod container is running before promoting
+    const inspect = await this.docker.getContainer(dep.preprod_container_id).inspect();
+    if (!inspect.State?.Running) {
+      this.updateStatus(dep.id, 'failed', { error_message: 'Preprod container stopped before approval' });
+      throw new Error('Preprod container is no longer running');
+    }
+
+    this.updateStatus(dep.id, 'promoting');
+    this.emitDeploymentEvent(dep.id, 'prod.promoting', {
+      deploymentId: dep.id,
+      projectSlug: project.slug,
+      targetSlot: dep.target_slot,
+      containerName: dep.preprod_container_name,
+    });
+
+    const previousSlot = project.active_slot;
+    const previousDeployment = project.active_deployment_id
+      ? this.getDeployment(project.active_deployment_id)
+      : undefined;
+    const previousContainerId = previousDeployment?.prod_container_id || null;
+
+    // Atomic zero-downtime route swap in Caddy
+    await this.caddy.upsertRoute({
+      routeId: `dli_${project.slug}_prod`,
+      listenPort: project.prod_port,
+      hostMatch: project.prod_domain,
+      upstreamHost: dep.preprod_container_name,
+      upstreamPort: project.container_port,
+      healthPath: project.healthcheck_path,
+    });
+
+    // Update project active/warm slots and deployment status
+    this.db
+      .prepare(
+        `UPDATE projects
+         SET active_slot = ?, active_deployment_id = ?, warm_slot = ?, warm_deployment_id = ?, updated_at = datetime('now')
+         WHERE id = ?`,
+      )
+      .run(
+        dep.target_slot,
+        dep.id,
+        previousSlot,
+        project.active_deployment_id,
+        project.id,
+      );
+
+    this.updateStatus(dep.id, 'deployed', {
+      prod_container_id: dep.preprod_container_id,
+      previous_container_id: previousContainerId,
+      approved_by: params.approvedBy,
+      approved_at: new Date().toISOString(),
+    });
+
+    writeAuditLog(this.db, {
+      actorType: 'user',
+      actorId: params.approvedBy,
+      actorLabel: params.approvedBy,
+      action: 'deployment.approved_promoted',
+      target: `${project.slug}:${dep.id}`,
+      metadata: {
+        targetSlot: dep.target_slot,
+        previousSlot,
+        imageRef: dep.image_ref,
+      },
+      ip: params.ip,
+    });
+
+    const prodUrl = project.prod_domain
+      ? `http://${project.prod_domain}`
+      : `http://${this.config.publicHost}:${project.prod_port}`;
+
+    this.emitDeploymentEvent(dep.id, 'prod.healthy', {
+      deploymentId: dep.id,
+      projectSlug: project.slug,
+      prodUrl,
+      activeSlot: dep.target_slot,
+      warmRollbackAvailable: Boolean(previousContainerId),
+      message: 'Production traffic switched atomically with zero downtime.',
+    });
+
+    return this.getDeployment(dep.id)!;
+  }
+
+  async rejectDeployment(params: {
+    deploymentId: string;
+    rejectedBy: string;
+    reason?: string;
+    ip?: string;
+  }): Promise<DeploymentRow> {
+    const dep = this.getDeployment(params.deploymentId);
+    if (!dep) throw new Error('Deployment not found');
+    if (dep.status !== 'awaiting_approval') {
+      throw new Error(`Cannot reject deployment in '${dep.status}' state`);
+    }
+
+    if (dep.preprod_container_id) {
+      await this.docker.getContainer(dep.preprod_container_id).remove({ force: true }).catch(() => {});
+    }
+
+    this.updateStatus(dep.id, 'rejected', {
+      approved_by: params.rejectedBy,
+      approved_at: new Date().toISOString(),
+      error_message: params.reason || 'Rejected by reviewer',
+    });
+
+    writeAuditLog(this.db, {
+      actorType: 'user',
+      actorId: params.rejectedBy,
+      actorLabel: params.rejectedBy,
+      action: 'deployment.rejected',
+      target: dep.id,
+      metadata: { reason: params.reason },
+      ip: params.ip,
+    });
+
+    this.emitDeploymentEvent(dep.id, 'deployment.rejected', {
+      deploymentId: dep.id,
+      rejectedBy: params.rejectedBy,
+      reason: params.reason || 'Rejected by reviewer',
+    });
+
+    return this.getDeployment(dep.id)!;
+  }
+
+  async rollbackProject(params: {
+    projectId: string;
+    triggeredBy: string;
+    reason?: string;
+    ip?: string;
+  }): Promise<{ project: ProjectRow; restoredDeploymentId: string }> {
+    const project = this.db
+      .prepare(`SELECT * FROM projects WHERE id = ?`)
+      .get(params.projectId) as ProjectRow | undefined;
+    if (!project) throw new Error('Project not found');
+    if (!project.warm_deployment_id || !project.warm_slot) {
+      throw new Error('No warm previous production deployment available for instant rollback');
+    }
+
+    const warmDep = this.getDeployment(project.warm_deployment_id);
+    if (!warmDep || !warmDep.prod_container_id) {
+      throw new Error('Warm rollback container record not found');
+    }
+
+    const warmContainerName = warmDep.preprod_container_name || `dli-${project.slug}-${project.warm_slot}`;
+    const container = this.docker.getContainer(warmDep.prod_container_id);
+    const inspect = await container.inspect();
+    if (!inspect.State?.Running) {
+      await container.start();
+    }
+
+    // Atomic reverse cutover back to warm container
+    await this.caddy.upsertRoute({
+      routeId: `dli_${project.slug}_prod`,
+      listenPort: project.prod_port,
+      hostMatch: project.prod_domain,
+      upstreamHost: warmContainerName,
+      upstreamPort: project.container_port,
+      healthPath: project.healthcheck_path,
+    });
+
+    const currentActiveDepId = project.active_deployment_id;
+    const currentActiveSlot = project.active_slot;
+
+    this.db
+      .prepare(
+        `UPDATE projects
+         SET active_slot = ?, active_deployment_id = ?, warm_slot = ?, warm_deployment_id = ?, updated_at = datetime('now')
+         WHERE id = ?`,
+      )
+      .run(
+        project.warm_slot,
+        warmDep.id,
+        currentActiveSlot,
+        currentActiveDepId,
+        project.id,
+      );
+
+    if (currentActiveDepId) {
+      this.updateStatus(currentActiveDepId, 'rolled_back', {
+        error_message: params.reason || `Rolled back by ${params.triggeredBy}`,
+      });
+      this.emitDeploymentEvent(currentActiveDepId, 'deployment.rolled_back', {
+        deploymentId: currentActiveDepId,
+        restoredDeploymentId: warmDep.id,
+        restoredSlot: project.warm_slot,
+        triggeredBy: params.triggeredBy,
+        reason: params.reason || 'Manual instant reversal',
+      });
+    }
+
+    writeAuditLog(this.db, {
+      actorType: 'user',
+      actorId: params.triggeredBy,
+      actorLabel: params.triggeredBy,
+      action: 'deployment.rolled_back',
+      target: `${project.slug}:${currentActiveDepId || 'unknown'}->${warmDep.id}`,
+      metadata: { reason: params.reason, restoredSlot: project.warm_slot },
+      ip: params.ip,
+    });
+
+    const updatedProject = this.db
+      .prepare(`SELECT * FROM projects WHERE id = ?`)
+      .get(project.id) as ProjectRow;
+    return { project: updatedProject, restoredDeploymentId: warmDep.id };
+  }
+}
