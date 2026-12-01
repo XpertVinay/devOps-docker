@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { EventEmitter } from 'node:events';
 import tar from 'tar-stream';
 import YAML from 'yaml';
@@ -43,6 +45,7 @@ export interface ProjectRow {
   warm_slot: 'blue' | 'green' | null;
   active_deployment_id: string | null;
   warm_deployment_id: string | null;
+  config_path?: string | null;
   build_context?: string | null;
   build_dockerfile?: string | null;
   build_args_json?: string;
@@ -397,6 +400,330 @@ export class DeploymentEngine extends EventEmitter {
     return null;
   }
 
+  private parseDotEnvFile(filePath: string): Record<string, string> {
+    if (!this.isExistingFile(filePath)) return {};
+    const content = fs.readFileSync(filePath, 'utf8');
+    const vars: Record<string, string> = {};
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const eqIdx = line.indexOf('=');
+      if (eqIdx === -1) continue;
+      const key = line.slice(0, eqIdx).trim();
+      let val = line.slice(eqIdx + 1).trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"')) ||
+        (val.startsWith("'") && val.endsWith("'"))
+      ) {
+        val = val.slice(1, -1);
+      }
+      vars[key] = val;
+    }
+    return vars;
+  }
+
+  private interpolateEnv(value: string, envMap: Record<string, string>): string {
+    return value.replace(/\$\{([A-Za-z0-9_]+)(?::-([^}]*))?\}/g, (_m, key: string, fallback?: string) => {
+      if (envMap[key] !== undefined && envMap[key] !== '') return envMap[key];
+      return fallback ?? '';
+    });
+  }
+
+  private async pickHostHelperImage(): Promise<string | null> {
+    const hostId = os.hostname();
+    if (hostId) {
+      try {
+        const selfInfo = await this.docker.getContainer(hostId).inspect();
+        if (selfInfo?.Config?.Image) return selfInfo.Config.Image;
+      } catch {
+        // Not running inside a container or container inspect unavailable
+      }
+    }
+
+    try {
+      const images = await this.docker.listImages();
+      const tags: string[] = [];
+      for (const img of images) {
+        for (const tag of img.RepoTags || []) {
+          if (tag && tag !== '<none>:<none>') tags.push(tag);
+        }
+      }
+      if (tags.length === 0) return null;
+
+      const preferred = [
+        /control-plane/i,
+        /docker-logging-infra/i,
+        /^caddy:/i,
+        /^alpine:/i,
+        /^busybox:/i,
+        /^node:.*alpine/i,
+        /^node:/i,
+        /^debian:/i,
+        /^ubuntu:/i,
+      ];
+      for (const pat of preferred) {
+        const hit = tags.find((t) => pat.test(t));
+        if (hit) return hit;
+      }
+      return tags.find((t) => !/hello-world|scratch/i.test(t)) || tags[0];
+    } catch {
+      return null;
+    }
+  }
+
+  private async extractTarGzFromContainerArchive(
+    archiveStream: NodeJS.ReadableStream,
+    destDir: string,
+  ): Promise<void> {
+    await new Promise<void>((resolve, reject) => {
+      const outerExtract = tar.extract();
+      let foundArchive = false;
+      let settled = false;
+
+      const fail = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(err instanceof Error ? err : new Error(String(err)));
+      };
+
+      outerExtract.on('entry', (header, entryStream, next) => {
+        if (header.type === 'file' && path.posix.basename(header.name) === 'ctx.tar.gz') {
+          foundArchive = true;
+          const gunzip = zlib.createGunzip();
+          const innerExtract = tar.extract();
+
+          innerExtract.on('entry', (innerHeader, innerStream, innerNext) => {
+            const rel = innerHeader.name.replace(/^\.\//, '').replace(/^\/+/, '');
+            if (!rel || rel === '.') {
+              innerStream.resume();
+              innerNext();
+              return;
+            }
+            const dest = path.resolve(destDir, rel);
+            if (dest !== destDir && !dest.startsWith(destDir + path.sep)) {
+              innerStream.resume();
+              innerNext();
+              return;
+            }
+
+            if (innerHeader.type === 'directory') {
+              fs.mkdirSync(dest, { recursive: true });
+              innerStream.resume();
+              innerNext();
+              return;
+            }
+
+            if (innerHeader.type === 'symlink') {
+              fs.mkdirSync(path.dirname(dest), { recursive: true });
+              try {
+                if (innerHeader.linkname) {
+                  fs.symlinkSync(innerHeader.linkname, dest);
+                }
+              } catch {
+                // Ignore unsupported/duplicate symlinks
+              }
+              innerStream.resume();
+              innerNext();
+              return;
+            }
+
+            if (innerHeader.type === 'file') {
+              fs.mkdirSync(path.dirname(dest), { recursive: true });
+              const out = fs.createWriteStream(dest, {
+                mode: innerHeader.mode ? innerHeader.mode & 0o777 : 0o644,
+              });
+              out.on('finish', () => innerNext());
+              out.on('error', (err) => innerNext(err));
+              innerStream.on('error', (err) => innerNext(err));
+              innerStream.pipe(out);
+              return;
+            }
+
+            innerStream.resume();
+            innerNext();
+          });
+
+          innerExtract.on('finish', () => next());
+          innerExtract.on('error', (err) => next(err));
+          gunzip.on('error', (err) => innerExtract.destroy(err));
+          entryStream.on('error', (err) => gunzip.destroy(err));
+
+          entryStream.pipe(gunzip).pipe(innerExtract);
+        } else {
+          entryStream.resume();
+          next();
+        }
+      });
+
+      outerExtract.on('finish', () => {
+        if (settled) return;
+        settled = true;
+        if (!foundArchive) {
+          reject(new Error('Host context archive was missing from helper container'));
+        } else {
+          resolve();
+        }
+      });
+      outerExtract.on('error', fail);
+      archiveStream.on('error', fail);
+      archiveStream.pipe(outerExtract);
+    });
+  }
+
+  private async fetchHostContextViaDocker(
+    rawHostPath: string,
+    allowFileRetry = true,
+  ): Promise<{ resolvedPath: string; cleanupDir: string } | null> {
+    const normalized = path.posix.normalize(rawHostPath.replace(/\\/g, '/')).replace(/\/+$/, '') || '/';
+    if (!normalized.startsWith('/') || normalized === '/') {
+      return null;
+    }
+
+    const helperImage = await this.pickHostHelperImage();
+    if (!helperImage) return null;
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dli-hostctx-'));
+    let helper: Docker.Container | null = null;
+    let shouldKeepTmpDir = false;
+
+    const packScript = [
+      'set -e',
+      'if [ -f /hostctx ]; then echo "__DLI_IS_FILE__" >&2; exit 42; fi',
+      'if [ ! -d /hostctx ]; then echo "Host path is not a directory" >&2; exit 1; fi',
+      'mkdir -p /tmp/dli',
+      "printf '.git\\n' > /tmp/dli/excludes",
+      'if [ -f /hostctx/.dockerignore ]; then',
+      "  sed -e 's/\\r$//' -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' -e '/^!/d' -e 's|^/||' -e 's|/$||' /hostctx/.dockerignore >> /tmp/dli/excludes",
+      'else',
+      "  printf 'node_modules\\n.venv\\nvenv\\n__pycache__\\n' >> /tmp/dli/excludes",
+      'fi',
+      'tar -czf /tmp/dli/ctx.tar.gz -C /hostctx --exclude=.git -X /tmp/dli/excludes .',
+    ].join('\n');
+
+    try {
+      helper = await this.docker.createContainer({
+        Image: helperImage,
+        User: '0:0',
+        Entrypoint: ['/bin/sh', '-c'],
+        Cmd: [packScript],
+        Labels: {
+          'dli.managed': 'true',
+          'dli.ephemeral_context': 'true',
+        },
+        HostConfig: {
+          Mounts: [
+            {
+              Type: 'bind',
+              Source: normalized,
+              Target: '/hostctx',
+              ReadOnly: true,
+            },
+          ],
+          AutoRemove: false,
+        },
+      });
+
+      await helper.start();
+      const waitRes = (await helper.wait()) as { StatusCode: number };
+
+      if (waitRes.StatusCode === 42 && allowFileRetry) {
+        const parentDir = path.posix.dirname(normalized);
+        const fileName = path.posix.basename(normalized);
+        await helper.remove({ force: true }).catch(() => {});
+        helper = null;
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+
+        const parentFetched = await this.fetchHostContextViaDocker(parentDir, false);
+        if (!parentFetched) return null;
+        const candidateFile = path.join(parentFetched.resolvedPath, fileName);
+        if (!this.isExistingFile(candidateFile)) {
+          fs.rmSync(parentFetched.cleanupDir, { recursive: true, force: true });
+          return null;
+        }
+        return { resolvedPath: candidateFile, cleanupDir: parentFetched.cleanupDir };
+      }
+
+      if (waitRes.StatusCode !== 0) {
+        let stderrText = '';
+        try {
+          const rawLogs = (await helper.logs({ stdout: false, stderr: true })) as unknown as Buffer;
+          stderrText = Buffer.isBuffer(rawLogs)
+            ? rawLogs.toString('utf8').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '').trim()
+            : String(rawLogs || '').trim();
+        } catch {
+          // ignore
+        }
+        throw new Error(
+          `Failed to read host build directory '${normalized}' via Docker (exit ${waitRes.StatusCode})${stderrText ? `: ${stderrText}` : ''}`,
+        );
+      }
+
+      const archiveStream = (await helper.getArchive({
+        path: '/tmp/dli/ctx.tar.gz',
+      })) as unknown as NodeJS.ReadableStream;
+      await this.extractTarGzFromContainerArchive(archiveStream, tmpDir);
+      shouldKeepTmpDir = true;
+      return { resolvedPath: tmpDir, cleanupDir: tmpDir };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        /bind source path does not exist|no such file or directory|invalid mount config|path .* not found/i.test(
+          msg,
+        )
+      ) {
+        return null;
+      }
+      throw err;
+    } finally {
+      if (helper) {
+        await helper.remove({ force: true }).catch(() => {});
+      }
+      if (!shouldKeepTmpDir) {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  }
+
+  private async resolveBuildContextAsync(
+    project: ProjectRow,
+    overridePath?: string | null,
+    allowConfigFallback = false,
+  ): Promise<{ contextPath: string; cleanupDir: string | null } | null> {
+    const root = this.config.projectsRoot;
+    const rawOverride = overridePath?.trim();
+
+    if (rawOverride) {
+      const resolved = this.resolveMappedPath(rawOverride);
+      if (resolved) return { contextPath: resolved, cleanupDir: null };
+
+      if (rawOverride.startsWith('/')) {
+        const fromHost = await this.fetchHostContextViaDocker(rawOverride);
+        if (fromHost) {
+          return { contextPath: fromHost.resolvedPath, cleanupDir: fromHost.cleanupDir };
+        }
+      }
+
+      throw new Error(
+        `Build directory path '${rawOverride}' was not found (checked direct path, under ${root || 'PROJECTS_ROOT'}, and host Docker mount). Ensure the directory exists or is mounted under PROJECTS_HOST_PATH.`,
+      );
+    }
+
+    const local = this.resolveBuildContext(project);
+    if (local) return { contextPath: local, cleanupDir: null };
+
+    if (allowConfigFallback) {
+      const hostFallback = project.build_context || project.config_path || null;
+      if (hostFallback && hostFallback.startsWith('/')) {
+        const fromHost = await this.fetchHostContextViaDocker(hostFallback);
+        if (fromHost) {
+          return { contextPath: fromHost.resolvedPath, cleanupDir: fromHost.cleanupDir };
+        }
+      }
+    }
+
+    return null;
+  }
+
   private resolveBuildContext(project: ProjectRow, overridePath?: string | null): string | null {
     const root = this.config.projectsRoot;
     const rawOverride = overridePath?.trim();
@@ -469,6 +796,159 @@ export class DeploymentEngine extends EventEmitter {
     }
   }
 
+  private parseComposePortMapping(
+    rawPort: unknown,
+    envMap: Record<string, string>,
+  ): { hostPort?: number; containerPort?: number } {
+    if (typeof rawPort === 'number') {
+      return { hostPort: rawPort, containerPort: rawPort };
+    }
+    if (typeof rawPort === 'string') {
+      const resolved = this.interpolateEnv(rawPort, envMap).replace(/\/(tcp|udp)$/i, '');
+      const parts = resolved.split(':');
+      if (parts.length >= 2) {
+        const host = Number(parts[parts.length - 2]);
+        const container = Number(parts[parts.length - 1]);
+        return {
+          hostPort: Number.isFinite(host) && host > 0 ? host : undefined,
+          containerPort: Number.isFinite(container) && container > 0 ? container : undefined,
+        };
+      }
+      const single = Number(parts[0]);
+      return { containerPort: Number.isFinite(single) && single > 0 ? single : undefined };
+    }
+    if (rawPort && typeof rawPort === 'object') {
+      const obj = rawPort as { published?: number | string; target?: number | string };
+      const host = Number(obj.published);
+      const container = Number(obj.target);
+      return {
+        hostPort: Number.isFinite(host) && host > 0 ? host : undefined,
+        containerPort: Number.isFinite(container) && container > 0 ? container : undefined,
+      };
+    }
+    return {};
+  }
+
+  private parseDockerfileMetadata(filePath: string): {
+    exposedPort?: number;
+    healthcheckPath?: string;
+  } {
+    if (!this.isExistingFile(filePath)) return {};
+    const content = fs.readFileSync(filePath, 'utf8');
+    let exposedPort: number | undefined;
+    let healthcheckPath: string | undefined;
+
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      const exposeMatch = line.match(/^EXPOSE\s+(\d+)/i);
+      if (exposeMatch && !exposedPort) {
+        exposedPort = Number(exposeMatch[1]);
+      }
+      const hcMatch = line.match(/^HEALTHCHECK\b.*https?:\/\/[^/\s]+(\/[^\s'"]*)/i);
+      if (hcMatch) {
+        healthcheckPath = hcMatch[1];
+      }
+    }
+    return { exposedPort, healthcheckPath };
+  }
+
+  private extractBuildDirRuntimeDefaults(
+    baseDir: string,
+    project: ProjectRow,
+    builtDockerfilePath?: string,
+  ): {
+    env: Record<string, string>;
+    containerPort?: number;
+    healthcheckPath?: string;
+    volumes: string[];
+  } {
+    if (!this.isExistingDir(baseDir)) {
+      return { env: {}, volumes: [] };
+    }
+
+    const dotEnvVars: Record<string, string> = {
+      ...this.parseDotEnvFile(path.join(baseDir, '.env.example')),
+      ...this.parseDotEnvFile(path.join(baseDir, '.env')),
+    };
+    const env: Record<string, string> = { ...dotEnvVars };
+    let containerPort: number | undefined;
+    let healthcheckPath: string | undefined;
+    let volumes: string[] = [];
+
+    const rootDfMeta = this.parseDockerfileMetadata(path.join(baseDir, 'Dockerfile'));
+    if (rootDfMeta.exposedPort) containerPort = rootDfMeta.exposedPort;
+    if (rootDfMeta.healthcheckPath) healthcheckPath = rootDfMeta.healthcheckPath;
+
+    const composeName = ['docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml'].find((f) =>
+      this.isExistingFile(path.join(baseDir, f)),
+    );
+    if (composeName) {
+      try {
+        const parsed = YAML.parse(fs.readFileSync(path.join(baseDir, composeName), 'utf8')) as {
+          services?: Record<string, Record<string, unknown>>;
+        } | null;
+        if (parsed?.services) {
+          const entries = Object.entries(parsed.services);
+          const preferredNames = ['web', 'app', 'api', 'server', 'backend', 'frontend'];
+          const picked =
+            entries.find(([name]) => preferredNames.includes(name.toLowerCase())) ||
+            entries.find(([name]) => name.toLowerCase().includes(project.slug.toLowerCase())) ||
+            entries.find(([, svc]) => svc?.build && Array.isArray(svc?.ports) && svc.ports.length > 0) ||
+            entries.find(([, svc]) => Boolean(svc?.build)) ||
+            entries.find(([, svc]) => Array.isArray(svc?.ports) && svc.ports.length > 0) ||
+            entries[0];
+
+          if (picked) {
+            const [, svc] = picked;
+            if (svc.env_file) {
+              const envFiles = Array.isArray(svc.env_file) ? svc.env_file : [svc.env_file];
+              for (const ef of envFiles) {
+                const efPath = typeof ef === 'string' ? ef : (ef as { path?: string })?.path;
+                if (efPath) {
+                  Object.assign(env, this.parseDotEnvFile(path.resolve(baseDir, efPath)));
+                }
+              }
+            }
+            if (svc.environment && typeof svc.environment === 'object') {
+              if (Array.isArray(svc.environment)) {
+                for (const item of svc.environment) {
+                  const s = String(item);
+                  const idx = s.indexOf('=');
+                  if (idx > 0) {
+                    env[s.slice(0, idx)] = this.interpolateEnv(s.slice(idx + 1), dotEnvVars);
+                  }
+                }
+              } else {
+                for (const [k, v] of Object.entries(svc.environment as Record<string, unknown>)) {
+                  env[k] = this.interpolateEnv(String(v ?? ''), dotEnvVars);
+                }
+              }
+            }
+            if (Array.isArray(svc.ports) && svc.ports.length > 0) {
+              const mapping = this.parseComposePortMapping(svc.ports[0], dotEnvVars);
+              if (mapping.containerPort) containerPort = mapping.containerPort;
+            }
+            if (Array.isArray(svc.volumes)) {
+              volumes = svc.volumes
+                .map((v) => this.interpolateEnv(String(v), dotEnvVars))
+                .filter((v) => !v.startsWith('./') && !v.startsWith('.:'));
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed compose YAML
+      }
+    }
+
+    if (builtDockerfilePath && this.isExistingFile(builtDockerfilePath)) {
+      const dfMeta = this.parseDockerfileMetadata(builtDockerfilePath);
+      if (!containerPort && dfMeta.exposedPort) containerPort = dfMeta.exposedPort;
+      if (!healthcheckPath && dfMeta.healthcheckPath) healthcheckPath = dfMeta.healthcheckPath;
+    }
+
+    return { env, containerPort, healthcheckPath, volumes };
+  }
+
   private resolveComposeBuildTarget(
     baseDir: string,
     project: ProjectRow,
@@ -477,6 +957,11 @@ export class DeploymentEngine extends EventEmitter {
       this.isExistingFile(path.join(baseDir, f)),
     );
     if (!composeName) return null;
+
+    const dotEnvVars = {
+      ...this.parseDotEnvFile(path.join(baseDir, '.env.example')),
+      ...this.parseDotEnvFile(path.join(baseDir, '.env')),
+    };
 
     try {
       const parsed = YAML.parse(fs.readFileSync(path.join(baseDir, composeName), 'utf8')) as {
@@ -500,25 +985,28 @@ export class DeploymentEngine extends EventEmitter {
       const extraArgs: Record<string, string> = {};
 
       if (typeof svc.build === 'string') {
-        ctx = path.resolve(baseDir, svc.build);
+        ctx = path.resolve(baseDir, this.interpolateEnv(svc.build, dotEnvVars));
       } else if (svc.build && typeof svc.build === 'object') {
         const b = svc.build as {
           context?: string;
           dockerfile?: string;
           args?: Record<string, unknown> | string[];
         };
-        ctx = path.resolve(baseDir, b.context || '.');
-        df = b.dockerfile || 'Dockerfile';
+        const rawCtx = b.context ? this.interpolateEnv(b.context, dotEnvVars) : '.';
+        ctx = path.resolve(baseDir, rawCtx);
+        df = b.dockerfile ? this.interpolateEnv(b.dockerfile, dotEnvVars) : 'Dockerfile';
         if (b.args && typeof b.args === 'object') {
           if (Array.isArray(b.args)) {
             for (const item of b.args) {
               const s = String(item);
               const idx = s.indexOf('=');
-              if (idx > 0) extraArgs[s.slice(0, idx)] = s.slice(idx + 1);
+              if (idx > 0) {
+                extraArgs[s.slice(0, idx)] = this.interpolateEnv(s.slice(idx + 1), dotEnvVars);
+              }
             }
           } else {
             for (const [k, v] of Object.entries(b.args)) {
-              extraArgs[k] = String(v ?? '');
+              extraArgs[k] = this.interpolateEnv(String(v ?? ''), dotEnvVars);
             }
           }
         }
@@ -642,13 +1130,23 @@ export class DeploymentEngine extends EventEmitter {
     project: ProjectRow,
     imageRef: string,
     resolvedContextDir?: string,
-  ): Promise<void> {
+  ): Promise<{
+    env: Record<string, string>;
+    containerPort?: number;
+    healthcheckPath?: string;
+    volumes: string[];
+  }> {
     const rawContext = resolvedContextDir || this.resolveBuildContext(project);
     if (!rawContext) {
       throw new Error(`Build context directory unavailable for '${project.slug}'`);
     }
 
     const { contextDir, dockerfile, buildArgs } = this.resolveBuildTarget(rawContext, project);
+    const runtimeDefaults = this.extractBuildDirRuntimeDefaults(
+      this.isExistingDir(rawContext) ? rawContext : contextDir,
+      project,
+      path.join(contextDir, dockerfile),
+    );
 
     this.updateStatus(deploymentId, 'building');
     this.emitDeploymentEvent(deploymentId, 'preprod.building', {
@@ -686,6 +1184,7 @@ export class DeploymentEngine extends EventEmitter {
         status: 'succeeded',
         message: `Image ${imageRef} built successfully.`,
       });
+      return runtimeDefaults;
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : 'Image build failed';
       this.emitDeploymentEvent(deploymentId, 'preprod.building', {
@@ -704,31 +1203,63 @@ export class DeploymentEngine extends EventEmitter {
     imageRef: string,
     buildFromWorkspace?: boolean,
     buildContextPath?: string,
-  ): Promise<string> {
+  ): Promise<{
+    imageRef: string;
+    runtimeDefaults?: {
+      env: Record<string, string>;
+      containerPort?: number;
+      healthcheckPath?: string;
+      volumes: string[];
+    };
+  }> {
     const explicitDir = buildContextPath?.trim() || null;
-    const localBuildContext = this.resolveBuildContext(project, explicitDir);
+    let resolvedBuild: { contextPath: string; cleanupDir: string | null } | null = null;
 
-    // Explicit local-build request: build on the server and never pull from a remote registry.
-    if (buildFromWorkspace === true || (explicitDir && buildFromWorkspace !== false)) {
-      if (!localBuildContext) {
-        throw new Error(
-          `Build context not found for '${project.slug}' under ${this.config.projectsRoot}; cannot build on the server without pulling from registry.`,
+    try {
+      if (buildFromWorkspace !== false || explicitDir) {
+        resolvedBuild = await this.resolveBuildContextAsync(
+          project,
+          explicitDir,
+          buildFromWorkspace === true,
         );
       }
-      await this.buildProjectImage(deploymentId, project, imageRef, localBuildContext);
-      return imageRef;
-    }
 
-    // When a local codebase build context is configured and the caller did not explicitly opt out,
-    // build on the fly on the server instead of pulling from a container registry.
-    if (buildFromWorkspace !== false && localBuildContext) {
-      await this.buildProjectImage(deploymentId, project, imageRef, localBuildContext);
-      return imageRef;
+      // Explicit local-build request: build on the server and never pull from a remote registry.
+      if (buildFromWorkspace === true || (explicitDir && buildFromWorkspace !== false)) {
+        if (!resolvedBuild) {
+          throw new Error(
+            `Build context not found for '${project.slug}' under ${this.config.projectsRoot}; cannot build on the server without pulling from registry.`,
+          );
+        }
+        const runtimeDefaults = await this.buildProjectImage(
+          deploymentId,
+          project,
+          imageRef,
+          resolvedBuild.contextPath,
+        );
+        return { imageRef, runtimeDefaults };
+      }
+
+      // When a local codebase build context is configured and the caller did not explicitly opt out,
+      // build on the fly on the server instead of pulling from a container registry.
+      if (buildFromWorkspace !== false && resolvedBuild) {
+        const runtimeDefaults = await this.buildProjectImage(
+          deploymentId,
+          project,
+          imageRef,
+          resolvedBuild.contextPath,
+        );
+        return { imageRef, runtimeDefaults };
+      }
+    } finally {
+      if (resolvedBuild?.cleanupDir) {
+        fs.rmSync(resolvedBuild.cleanupDir, { recursive: true, force: true });
+      }
     }
 
     try {
       await this.docker.getImage(imageRef).inspect();
-      return imageRef;
+      return { imageRef };
     } catch {
       // If caller left the bare slug or placeholder ':preprod' tag on a Docker-only project,
       // check whether the project's discovered container image already exists locally.
@@ -737,7 +1268,7 @@ export class DeploymentEngine extends EventEmitter {
       if (isPlaceholderRef && project.default_image && project.default_image !== imageRef) {
         try {
           await this.docker.getImage(project.default_image).inspect();
-          return project.default_image;
+          return { imageRef: project.default_image };
         } catch {
           // Continue to registry pull attempt
         }
@@ -755,10 +1286,10 @@ export class DeploymentEngine extends EventEmitter {
             else resolve();
           });
         });
-        return imageRef;
+        return { imageRef };
       } catch (err) {
         const pullErr = err instanceof Error ? err.message : 'Image pull failed';
-        if (!localBuildContext) {
+        if (!resolvedBuild) {
           const hint = project.default_image
             ? ` Detected container image: '${project.default_image}'.`
             : '';
@@ -799,13 +1330,39 @@ export class DeploymentEngine extends EventEmitter {
 
     try {
       await this.ensureNetwork(project.network_name);
-      const effectiveImageRef = await this.ensureImage(
+      const { imageRef: effectiveImageRef, runtimeDefaults } = await this.ensureImage(
         deploymentId,
         project,
         imageRef,
         buildFromWorkspace,
         buildContextPath,
       );
+
+      const resolvedContainerPort =
+        project.container_port === 80 && runtimeDefaults?.containerPort
+          ? runtimeDefaults.containerPort
+          : project.container_port;
+      const resolvedHealthcheckPath =
+        project.healthcheck_path === '/' && runtimeDefaults?.healthcheckPath
+          ? runtimeDefaults.healthcheckPath
+          : project.healthcheck_path;
+
+      if (
+        resolvedContainerPort !== project.container_port ||
+        resolvedHealthcheckPath !== project.healthcheck_path
+      ) {
+        this.db
+          .prepare(
+            `UPDATE projects SET container_port = ?, healthcheck_path = ?, updated_at = datetime('now') WHERE id = ?`,
+          )
+          .run(resolvedContainerPort, resolvedHealthcheckPath, project.id);
+      }
+
+      const effectiveProject: ProjectRow = {
+        ...project,
+        container_port: resolvedContainerPort,
+        healthcheck_path: resolvedHealthcheckPath,
+      };
 
       this.updateStatus(deploymentId, 'preprod_starting');
       this.emitDeploymentEvent(deploymentId, 'preprod.starting', {
@@ -822,7 +1379,11 @@ export class DeploymentEngine extends EventEmitter {
         // Not present
       }
 
-      const envObj = JSON.parse(project.env_json || '{}') as Record<string, string>;
+      const projectEnvObj = JSON.parse(project.env_json || '{}') as Record<string, string>;
+      const envObj = {
+        ...(runtimeDefaults?.env || {}),
+        ...projectEnvObj,
+      };
       const envList = Object.entries({
         ...envObj,
         DLI_ENV: 'preprod',
@@ -830,7 +1391,8 @@ export class DeploymentEngine extends EventEmitter {
         DLI_DEPLOYMENT_ID: deploymentId,
       }).map(([k, v]) => `${k}=${v}`);
 
-      const binds = JSON.parse(project.volumes_json || '[]') as string[];
+      const projectBinds = JSON.parse(project.volumes_json || '[]') as string[];
+      const binds = projectBinds.length > 0 ? projectBinds : runtimeDefaults?.volumes || [];
       const useCaddyProxy = Boolean(this.config.caddyAdminUrl);
 
       const container = await this.docker.createContainer({
@@ -839,23 +1401,23 @@ export class DeploymentEngine extends EventEmitter {
         Env: envList,
         Labels: {
           'dli.managed': 'true',
-          'dli.project': project.slug,
+          'dli.project': effectiveProject.slug,
           'dli.slot': targetSlot,
           'dli.env': 'preprod',
           'dli.deployment_id': deploymentId,
         },
-        ExposedPorts: { [`${project.container_port}/tcp`]: {} },
+        ExposedPorts: { [`${effectiveProject.container_port}/tcp`]: {} },
         HostConfig: {
           Binds: binds,
-          NetworkMode: project.network_name,
+          NetworkMode: effectiveProject.network_name,
           // When Caddy manages ingress on apps_proxy_net, containers must NOT bind host ports
           // because Caddy already owns the published 8080-8099 / 9080-9099 port ranges.
           ...(useCaddyProxy
             ? {}
             : {
                 PortBindings: {
-                  [`${project.container_port}/tcp`]: [
-                    { HostPort: String(project.preprod_port) },
+                  [`${effectiveProject.container_port}/tcp`]: [
+                    { HostPort: String(effectiveProject.preprod_port) },
                   ],
                 },
               }),
@@ -875,13 +1437,19 @@ export class DeploymentEngine extends EventEmitter {
           const cName = (c.Names?.[0] || '').replace(/^\//, '');
           const labels = c.Labels || {};
           const belongsToProject =
-            labels['dli.project'] === project.slug ||
-            labels['com.docker.compose.project'] === project.slug ||
-            cName.startsWith(`${project.slug}_`) ||
-            cName.startsWith(`${project.slug.split('-')[0]}_`);
+            labels['dli.project'] === effectiveProject.slug ||
+            labels['com.docker.compose.project'] === effectiveProject.slug ||
+            cName.startsWith(`${effectiveProject.slug}_`) ||
+            cName.startsWith(`${effectiveProject.slug}-`) ||
+            cName.startsWith(`${effectiveProject.slug.split('-')[0]}_`);
           if (belongsToProject) {
             for (const netName of Object.keys(c.NetworkSettings?.Networks || {})) {
-              if (netName && netName !== project.network_name && netName !== 'bridge' && netName !== 'host') {
+              if (
+                netName &&
+                netName !== effectiveProject.network_name &&
+                netName !== 'bridge' &&
+                netName !== 'host'
+              ) {
                 siblingNets.add(netName);
               }
             }
@@ -903,12 +1471,12 @@ export class DeploymentEngine extends EventEmitter {
 
       // Register isolated Preprod route on Caddy
       await this.caddy.upsertRoute({
-        routeId: `dli_${project.slug}_preprod`,
-        listenPort: project.preprod_port,
-        hostMatch: project.preprod_domain,
+        routeId: `dli_${effectiveProject.slug}_preprod`,
+        listenPort: effectiveProject.preprod_port,
+        hostMatch: effectiveProject.preprod_domain,
         upstreamHost: containerName,
-        upstreamPort: project.container_port,
-        healthPath: project.healthcheck_path,
+        upstreamPort: effectiveProject.container_port,
+        healthPath: effectiveProject.healthcheck_path,
       });
 
       // 1. Docker HEALTHCHECK + Container Running Check
@@ -916,7 +1484,7 @@ export class DeploymentEngine extends EventEmitter {
         deploymentId,
         containerId,
         containerName,
-        project,
+        effectiveProject,
       );
       this.emitDeploymentEvent(deploymentId, 'preprod.healthcheck', healthSummary);
 
@@ -935,9 +1503,9 @@ export class DeploymentEngine extends EventEmitter {
           deploymentId,
           effectiveImageRef,
           smokeCmd,
-          project.network_name,
+          effectiveProject.network_name,
           containerName,
-          project.container_port,
+          effectiveProject.container_port,
         );
         this.emitDeploymentEvent(deploymentId, 'preprod.testing', testSummary);
         if (!testSummary.passed) {

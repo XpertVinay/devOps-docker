@@ -581,12 +581,27 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
                       buildFromWorkspace: val.trim() ? true : Boolean(selectedProject?.buildContext),
                     }));
                   }}
-                  placeholder="/projects/my-app or ./my-app"
+                  placeholder="/home/ubuntu/my-app or /projects/my-app"
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white font-mono placeholder-slate-600"
                 />
                 <p className="text-[11px] text-slate-500 mt-1">
-                  Directory containing the Dockerfile to build &amp; test in Preprod first before promoting to Prod.
+                  Server path containing the Dockerfile or docker-compose.yml (even outside <code>PROJECTS_ROOT</code>) to build &amp; test in Preprod before promoting to Prod.
                 </p>
+                {!triggerForm.buildContextPath.trim() && selectedProject?.configPath && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setTriggerForm((f) => ({
+                        ...f,
+                        buildContextPath: selectedProject.configPath || '',
+                        buildFromWorkspace: true,
+                      }))
+                    }
+                    className="mt-1.5 inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 px-2 py-1 text-[11px] font-mono text-sky-300 cursor-pointer"
+                  >
+                    Use detected path: {selectedProject.configPath}
+                  </button>
+                )}
               </div>
               <div>
                 <label className="block text-slate-400 mb-1">Git SHA (optional)</label>

@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Duplex, PassThrough } from 'node:stream';
+import zlib from 'node:zlib';
+import tar from 'tar-stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import type Docker from 'dockerode';
 import { buildApp, type AppContext } from '../src/app.js';
@@ -891,5 +893,156 @@ describe('Zero-Downtime Preprod -> Approval -> Prod & Quick Rollback + TCP/SSE',
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it('fetches unmounted host project path via Docker daemon when directory is outside PROJECTS_ROOT', async () => {
+    const innerPack = tar.pack();
+    innerPack.entry({ name: './docker-compose.yml' }, `services:
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile.api
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+`);
+    innerPack.entry({ name: './.env' }, 'OPENAI_API_KEY=host-secret-123\n');
+    innerPack.entry({ name: './api/Dockerfile.api' }, 'FROM python:3.12-slim\nEXPOSE 8000\n');
+    innerPack.finalize();
+
+    const innerChunks: Buffer[] = [];
+    await new Promise<void>((resolve, reject) => {
+      const gz = innerPack.pipe(zlib.createGzip());
+      gz.on('data', (c: Buffer) => innerChunks.push(c));
+      gz.on('end', resolve);
+      gz.on('error', reject);
+    });
+    const innerTarGz = Buffer.concat(innerChunks);
+
+    const buildCalls: Array<{ tag: string; dockerfile: string }> = [];
+    const createdConfigs: Array<Record<string, unknown>> = [];
+    const baseMock = createMockDocker(createdConfigs) as unknown as Record<string, unknown>;
+    const origCreate = baseMock.createContainer as (opts: Record<string, unknown>) => Promise<Record<string, unknown>>;
+
+    baseMock.listImages = async () => [{ RepoTags: ['caddy:2.9-alpine'] }];
+    baseMock.createContainer = async (opts: Record<string, unknown>) => {
+      const mounts = (opts.HostConfig as { Mounts?: Array<{ Source?: string }> } | undefined)?.Mounts;
+      if (mounts && mounts[0]?.Source === '/home/ubuntu/RAG-pipe') {
+        return {
+          id: 'helper-ctx-1',
+          start: async () => {},
+          wait: async () => ({ StatusCode: 0 }),
+          getArchive: async () => {
+            const outerPack = tar.pack();
+            outerPack.entry({ name: 'ctx.tar.gz', size: innerTarGz.length }, innerTarGz);
+            outerPack.finalize();
+            return outerPack;
+          },
+          remove: async () => {},
+        };
+      }
+      if (mounts && mounts[0]?.Source === '/home/ubuntu/missing-dir') {
+        throw new Error(
+          'invalid mount config for type "bind": bind source path does not exist: /home/ubuntu/missing-dir',
+        );
+      }
+      return origCreate(opts);
+    };
+    baseMock.buildImage = async (
+      stream: NodeJS.ReadableStream,
+      opts: { t: string; dockerfile: string },
+    ) => {
+      for await (const _chunk of stream) {
+        // consumed
+      }
+      buildCalls.push({ tag: opts.t, dockerfile: opts.dockerfile });
+      const s = new PassThrough();
+      s.end(JSON.stringify({ stream: 'Successfully built\n' }) + '\n');
+      return s;
+    };
+    baseMock.modem = {
+      followProgress: (stream: NodeJS.ReadableStream, onFinished: (err: Error | null) => void) => {
+        stream.on('data', () => {});
+        stream.on('end', () => onFinished(null));
+      },
+    };
+
+    const caddy = new MockCaddyClient();
+    ctx = await buildApp({
+      config: {
+        nodeEnv: 'test',
+        dbPath: ':memory:',
+        projectsRoot: '/nonexistent-dli-projects-root',
+        bootstrapAdminEmail: 'admin@test.local',
+        bootstrapAdminPassword: 'SuperStrongPassword!1',
+        caddyAdminUrl: 'http://caddy:2019',
+        preprodSoakSeconds: 0,
+        tcpTriggerEnabled: false,
+      },
+      docker: baseMock as unknown as Docker,
+      caddy,
+      probeRunner: { probeHttp: async () => ({ ok: true, status: 200, body: 'OK' }) },
+      startBackgroundWorkers: false,
+    });
+
+    const loginRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: 'admin@test.local', password: 'SuperStrongPassword!1' },
+    });
+    const adminCookie = extractCookie(loginRes.headers['set-cookie'], 'dli_access');
+
+    await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/projects',
+      headers: { cookie: adminCookie },
+      payload: { slug: 'rag-pipe', name: 'RAG Pipe', prodPort: 8086, preprodPort: 9086 },
+    });
+
+    // 1. Valid host directory outside PROJECTS_ROOT
+    const depOk = await ctx.engine.triggerDeployment({
+      projectSlug: 'rag-pipe',
+      imageRef: 'rag-pipe:preprod',
+      buildContextPath: '/home/ubuntu/RAG-pipe/',
+      buildFromWorkspace: true,
+      triggeredBy: 'user:admin@test.local',
+      triggerChannel: 'ui',
+    });
+
+    await new Promise((r) => setTimeout(r, 200));
+
+    expect(ctx.engine.getDeployment(depOk.id)!.status).toBe('awaiting_approval');
+    expect(buildCalls).toEqual([{ tag: 'rag-pipe:preprod', dockerfile: 'Dockerfile.api' }]);
+    const appCreate = createdConfigs.find((c) => c.name === 'dli-rag-pipe-blue');
+    expect(appCreate).toBeDefined();
+    expect(appCreate!.ExposedPorts).toEqual({ '8000/tcp': {} });
+    expect(appCreate!.Env).toContain('OPENAI_API_KEY=host-secret-123');
+    expect(caddy.routes.get('dli_rag-pipe_preprod')?.upstreamPort).toBe(8000);
+
+    const approveRes = await ctx.app.inject({
+      method: 'POST',
+      url: `/api/v1/deployments/${depOk.id}/approve`,
+      headers: { cookie: adminCookie },
+      payload: {},
+    });
+    expect(approveRes.statusCode).toBe(200);
+    expect(caddy.routes.get('dli_rag-pipe_prod')?.upstreamPort).toBe(8000);
+
+    // 2. Nonexistent host directory still fails fast
+    const depMissing = await ctx.engine.triggerDeployment({
+      projectSlug: 'rag-pipe',
+      imageRef: 'rag-pipe:preprod',
+      buildContextPath: '/home/ubuntu/missing-dir',
+      buildFromWorkspace: true,
+      triggeredBy: 'user:admin@test.local',
+      triggerChannel: 'ui',
+    });
+
+    await new Promise((r) => setTimeout(r, 150));
+
+    const failedDep = ctx.engine.getDeployment(depMissing.id)!;
+    expect(failedDep.status).toBe('failed');
+    expect(failedDep.error_message).toContain("Build directory path '/home/ubuntu/missing-dir' was not found");
   });
 });
