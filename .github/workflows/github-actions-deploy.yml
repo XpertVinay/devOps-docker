@@ -41,9 +41,9 @@ jobs:
         run: |
           docker compose up -d
           for i in $(seq 1 30); do
-            if curl -fsS http://localhost:3001/api/health >/dev/null && curl -fsS http://localhost/api/health >/dev/null; then
+            if curl -fsS http://localhost:3002/api/health >/dev/null && curl -fsS http://localhost:8880/api/health >/dev/null; then
               echo "Control plane and Caddy are healthy."
-              curl -fsS http://localhost:3001/api/health
+              curl -fsS http://localhost:3002/api/health
               echo ""
               exit 0
             fi
