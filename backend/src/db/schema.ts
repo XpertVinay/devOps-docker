@@ -98,6 +98,7 @@ const MIGRATIONS: string[] = [
       'failed'
     )),
     target_slot TEXT CHECK (target_slot IN ('blue', 'green')),
+    build_context TEXT,
     preprod_container_id TEXT,
     preprod_container_name TEXT,
     prod_container_id TEXT,
@@ -223,6 +224,12 @@ export function initDatabase(dbPath: string): DbInstance {
   }
   if (!colNames.has('default_image')) {
     db.exec(`ALTER TABLE projects ADD COLUMN default_image TEXT`);
+  }
+
+  const deploymentCols = db.prepare(`PRAGMA table_info(deployments)`).all() as Array<{ name: string }>;
+  const depColNames = new Set(deploymentCols.map((c) => c.name));
+  if (!depColNames.has('build_context')) {
+    db.exec(`ALTER TABLE deployments ADD COLUMN build_context TEXT`);
   }
 
   return db;

@@ -19,6 +19,7 @@ function mapDeploymentRow(r: Record<string, unknown>) {
     triggerChannel: r.trigger_channel,
     status: r.status,
     targetSlot: r.target_slot,
+    buildContext: r.build_context || null,
     preprodContainerId: r.preprod_container_id,
     preprodContainerName: r.preprod_container_name,
     prodContainerId: r.prod_container_id,
@@ -47,6 +48,7 @@ export function registerDeploymentRoutes(
     gitSha: z.string().optional(),
     smokeCmd: z.string().optional(),
     buildFromWorkspace: z.boolean().optional(),
+    buildContextPath: z.string().optional(),
   });
 
   app.get('/api/v1/deployments', { preHandler: [guards.requireUser()] }, async (request) => {
@@ -133,6 +135,7 @@ export function registerDeploymentRoutes(
           gitSha: body.gitSha,
           smokeCmd: body.smokeCmd,
           buildFromWorkspace: body.buildFromWorkspace,
+          buildContextPath: body.buildContextPath,
           triggeredBy,
           triggerChannel,
           ip: request.ip,

@@ -57,6 +57,7 @@ export interface DeploymentRow {
   trigger_channel: 'https' | 'tcp' | 'ui';
   status: DeploymentStatus;
   target_slot: 'blue' | 'green';
+  build_context?: string | null;
   preprod_container_id: string | null;
   preprod_container_name: string | null;
   prod_container_id: string | null;
@@ -195,6 +196,7 @@ export class DeploymentEngine extends EventEmitter {
     gitSha?: string;
     smokeCmd?: string;
     buildFromWorkspace?: boolean;
+    buildContextPath?: string;
     triggeredBy: string;
     triggerChannel: 'https' | 'tcp' | 'ui';
     ip?: string;
@@ -220,6 +222,7 @@ export class DeploymentEngine extends EventEmitter {
     const targetSlot: 'blue' | 'green' = project.active_slot === 'blue' ? 'green' : 'blue';
     const deploymentId = crypto.randomUUID();
     const preprodContainerName = `dli-${project.slug}-${targetSlot}`;
+    const buildContextPath = params.buildContextPath?.trim() || null;
     const previewUrl = project.preprod_domain
       ? `http://${project.preprod_domain}`
       : `http://${this.config.publicHost}:${project.preprod_port}`;
@@ -227,8 +230,8 @@ export class DeploymentEngine extends EventEmitter {
     this.db
       .prepare(
         `INSERT INTO deployments
-         (id, project_id, image_ref, git_sha, triggered_by, trigger_channel, status, target_slot, preprod_container_name, preview_url)
-         VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
+         (id, project_id, image_ref, git_sha, triggered_by, trigger_channel, status, target_slot, build_context, preprod_container_name, preview_url)
+         VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)`,
       )
       .run(
         deploymentId,
@@ -238,6 +241,7 @@ export class DeploymentEngine extends EventEmitter {
         params.triggeredBy,
         params.triggerChannel,
         targetSlot,
+        buildContextPath,
         preprodContainerName,
         previewUrl,
       );
@@ -248,7 +252,12 @@ export class DeploymentEngine extends EventEmitter {
       actorLabel: params.triggeredBy,
       action: 'deployment.triggered',
       target: `${project.slug}:${deploymentId}`,
-      metadata: { imageRef: params.imageRef, gitSha: params.gitSha, channel: params.triggerChannel },
+      metadata: {
+        imageRef: params.imageRef,
+        gitSha: params.gitSha,
+        buildContextPath,
+        channel: params.triggerChannel,
+      },
       ip: params.ip,
     });
 
@@ -257,6 +266,7 @@ export class DeploymentEngine extends EventEmitter {
       projectSlug: project.slug,
       imageRef: params.imageRef,
       gitSha: params.gitSha || null,
+      buildContextPath,
       targetSlot,
       previewUrl,
     });
@@ -268,6 +278,7 @@ export class DeploymentEngine extends EventEmitter {
       params.imageRef,
       params.smokeCmd || project.smoke_cmd || undefined,
       params.buildFromWorkspace,
+      buildContextPath || undefined,
     ).catch(() => {});
 
     return this.getDeployment(deploymentId)!;
@@ -346,12 +357,46 @@ export class DeploymentEngine extends EventEmitter {
     return pack as unknown as NodeJS.ReadableStream;
   }
 
-  private resolveBuildContext(project: ProjectRow): string | null {
-    if (project.build_context && fs.existsSync(project.build_context)) {
+  private isExistingDir(dirPath: string): boolean {
+    try {
+      return fs.existsSync(dirPath) && fs.statSync(dirPath).isDirectory();
+    } catch {
+      return false;
+    }
+  }
+
+  private resolveBuildContext(project: ProjectRow, overridePath?: string | null): string | null {
+    const root = this.config.projectsRoot;
+    const rawOverride = overridePath?.trim();
+
+    if (rawOverride) {
+      if (this.isExistingDir(rawOverride)) {
+        return path.resolve(rawOverride);
+      }
+      if (root && this.isExistingDir(root)) {
+        if (!path.isAbsolute(rawOverride)) {
+          const relCandidate = path.resolve(root, rawOverride);
+          if (this.isExistingDir(relCandidate)) {
+            return relCandidate;
+          }
+        }
+        const segments = rawOverride.split(/[\\/]+/).filter(Boolean);
+        for (let i = 0; i < segments.length; i++) {
+          const mappedCandidate = path.join(root, ...segments.slice(i));
+          if (this.isExistingDir(mappedCandidate)) {
+            return mappedCandidate;
+          }
+        }
+      }
+      throw new Error(
+        `Build directory path '${rawOverride}' was not found (checked direct path and under ${root || 'PROJECTS_ROOT'}). Ensure the directory exists or is mounted under PROJECTS_HOST_PATH.`,
+      );
+    }
+
+    if (project.build_context && this.isExistingDir(project.build_context)) {
       return project.build_context;
     }
-    const root = this.config.projectsRoot;
-    if (!root || !fs.existsSync(root)) return null;
+    if (!root || !this.isExistingDir(root)) return null;
 
     const candidates: string[] = [];
     if (project.build_context) {
@@ -360,7 +405,7 @@ export class DeploymentEngine extends EventEmitter {
     candidates.push(path.join(root, project.slug));
 
     for (const candidate of candidates) {
-      if (fs.existsSync(candidate)) {
+      if (this.isExistingDir(candidate)) {
         return candidate;
       }
     }
@@ -388,11 +433,19 @@ export class DeploymentEngine extends EventEmitter {
     resolvedContextDir?: string,
   ): Promise<void> {
     const contextDir = resolvedContextDir || this.resolveBuildContext(project);
-    if (!contextDir || !fs.existsSync(contextDir)) {
+    if (!contextDir || !this.isExistingDir(contextDir)) {
       throw new Error(`Build context directory unavailable for '${project.slug}'`);
     }
 
-    const dockerfile = project.build_dockerfile || 'Dockerfile';
+    const dockerfile =
+      project.build_dockerfile &&
+      (contextDir === project.build_context ||
+        fs.existsSync(path.join(contextDir, project.build_dockerfile)))
+        ? project.build_dockerfile
+        : 'Dockerfile';
+    if (!fs.existsSync(path.join(contextDir, dockerfile))) {
+      throw new Error(`Dockerfile '${dockerfile}' not found in build directory '${contextDir}'`);
+    }
     const buildArgs = JSON.parse(project.build_args_json || '{}') as Record<string, string>;
 
     this.updateStatus(deploymentId, 'building');
@@ -448,11 +501,13 @@ export class DeploymentEngine extends EventEmitter {
     project: ProjectRow,
     imageRef: string,
     buildFromWorkspace?: boolean,
+    buildContextPath?: string,
   ): Promise<string> {
-    const localBuildContext = this.resolveBuildContext(project);
+    const explicitDir = buildContextPath?.trim() || null;
+    const localBuildContext = this.resolveBuildContext(project, explicitDir);
 
     // Explicit local-build request: build on the server and never pull from a remote registry.
-    if (buildFromWorkspace === true) {
+    if (buildFromWorkspace === true || (explicitDir && buildFromWorkspace !== false)) {
       if (!localBuildContext) {
         throw new Error(
           `Build context not found for '${project.slug}' under ${this.config.projectsRoot}; cannot build on the server without pulling from registry.`,
@@ -535,6 +590,7 @@ export class DeploymentEngine extends EventEmitter {
     imageRef: string,
     smokeCmd?: string,
     buildFromWorkspace?: boolean,
+    buildContextPath?: string,
   ): Promise<void> {
     const targetSlot: 'blue' | 'green' = project.active_slot === 'blue' ? 'green' : 'blue';
     const containerName = `dli-${project.slug}-${targetSlot}`;
@@ -546,6 +602,7 @@ export class DeploymentEngine extends EventEmitter {
         project,
         imageRef,
         buildFromWorkspace,
+        buildContextPath,
       );
 
       this.updateStatus(deploymentId, 'preprod_starting');

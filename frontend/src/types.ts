@@ -100,6 +100,7 @@ export interface DeploymentItem {
   triggerChannel: 'https' | 'tcp' | 'ui';
   status: string;
   targetSlot: 'blue' | 'green';
+  buildContext?: string | null;
   preprodContainerId: string | null;
   preprodContainerName: string | null;
   prodContainerId: string | null;

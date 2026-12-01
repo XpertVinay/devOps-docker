@@ -45,6 +45,7 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
       return {
         projectSlug: '',
         imageRef: 'nginx:alpine',
+        buildContextPath: '',
         buildFromWorkspace: false,
       };
     }
@@ -53,6 +54,7 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
       imageRef: proj.buildContext
         ? `${proj.slug}:preprod`
         : proj.defaultImage || `${proj.slug}:latest`,
+      buildContextPath: proj.buildContext || '',
       buildFromWorkspace: Boolean(proj.buildContext),
     };
   };
@@ -62,12 +64,14 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
   const [triggerForm, setTriggerForm] = useState({
     projectSlug: '',
     imageRef: 'nginx:alpine',
+    buildContextPath: '',
     gitSha: '',
     smokeCmd: '',
     buildFromWorkspace: true,
   });
 
   const selectedProject = projects.find((p) => p.slug === triggerForm.projectSlug);
+  const hasBuildSource = Boolean(triggerForm.buildContextPath.trim() || selectedProject?.buildContext);
 
   // Live SSE Event Drawer
   const [selectedDepId, setSelectedDepId] = useState<string | null>(null);
@@ -204,6 +208,7 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
         body: JSON.stringify({
           projectSlug: triggerForm.projectSlug,
           imageRef: triggerForm.imageRef,
+          buildContextPath: triggerForm.buildContextPath.trim() || undefined,
           gitSha: triggerForm.gitSha || undefined,
           smokeCmd: triggerForm.smokeCmd || undefined,
           buildFromWorkspace: triggerForm.buildFromWorkspace,
@@ -281,6 +286,11 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
                       </span>
                     </div>
                     <div className="font-mono text-xs text-slate-300 mt-1">{dep.imageRef}</div>
+                    {dep.buildContext && (
+                      <div className="font-mono text-[11px] text-sky-300/90 mt-0.5 truncate max-w-xs" title={dep.buildContext}>
+                        Dir: {dep.buildContext}
+                      </div>
+                    )}
                     <div className="text-[11px] text-slate-400 mt-0.5">
                       Triggered via <span className="uppercase">{dep.triggerChannel}</span> by{' '}
                       {dep.triggeredBy}
@@ -473,6 +483,11 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
                 </td>
                 <td className="px-4 py-3 font-mono text-xs text-slate-300">
                   <div>{d.imageRef}</div>
+                  {d.buildContext && (
+                    <div className="text-[11px] text-sky-400/90 truncate max-w-[240px]" title={d.buildContext}>
+                      {d.buildContext}
+                    </div>
+                  )}
                   {d.gitSha && <div className="text-slate-500">{d.gitSha.slice(0, 12)}</div>}
                 </td>
                 <td className="px-4 py-3 text-xs uppercase text-slate-400">{d.triggerChannel}</td>
@@ -553,6 +568,27 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
                 />
               </div>
               <div>
+                <label className="block text-slate-400 mb-1">
+                  Build Directory Path <span className="text-slate-500">(optional · Preprod test → Prod)</span>
+                </label>
+                <input
+                  value={triggerForm.buildContextPath}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setTriggerForm((f) => ({
+                      ...f,
+                      buildContextPath: val,
+                      buildFromWorkspace: val.trim() ? true : Boolean(selectedProject?.buildContext),
+                    }));
+                  }}
+                  placeholder="/projects/my-app or ./my-app"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white font-mono placeholder-slate-600"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Directory containing the Dockerfile to build &amp; test in Preprod first before promoting to Prod.
+                </p>
+              </div>
+              <div>
                 <label className="block text-slate-400 mb-1">Git SHA (optional)</label>
                 <input
                   value={triggerForm.gitSha}
@@ -562,26 +598,26 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
               </div>
               <label
                 className={`flex items-center gap-2 pt-1 ${
-                  selectedProject?.buildContext
+                  hasBuildSource
                     ? 'text-slate-300 cursor-pointer'
                     : 'text-slate-500 cursor-not-allowed'
                 }`}
               >
                 <input
                   type="checkbox"
-                  disabled={!selectedProject?.buildContext}
-                  checked={Boolean(selectedProject?.buildContext) && triggerForm.buildFromWorkspace}
+                  disabled={!hasBuildSource}
+                  checked={hasBuildSource && triggerForm.buildFromWorkspace}
                   onChange={(e) =>
                     setTriggerForm({ ...triggerForm, buildFromWorkspace: e.target.checked })
                   }
                   className="rounded border-slate-700 bg-slate-950"
                 />
-                Build image from project Dockerfile / docker-compose.yml
+                Build image from directory Dockerfile / docker-compose.yml
               </label>
-              {!selectedProject?.buildContext && selectedProject && (
+              {!hasBuildSource && selectedProject && (
                 <p className="text-[11px] text-amber-300/90 bg-amber-500/10 border border-amber-500/30 rounded-lg px-2.5 py-1.5">
                   No workspace Dockerfile/compose found under <code>PROJECTS_ROOT</code> for{' '}
-                  <code>{selectedProject.slug}</code>. Uses local or registry image
+                  <code>{selectedProject.slug}</code>. Enter a Build Directory Path above or use a local/registry image
                   {selectedProject.defaultImage
                     ? ` (detected: ${selectedProject.defaultImage})`
                     : ''}

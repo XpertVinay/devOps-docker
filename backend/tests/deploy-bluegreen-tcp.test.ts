@@ -609,4 +609,174 @@ describe('Zero-Downtime Preprod -> Approval -> Prod & Quick Rollback + TCP/SSE',
     expect(createdConfigs[0]?.Image).toBe('rag-pipe-local:v1');
     expect(ctx.engine.getDeployment(dep.id)!.status).toBe('awaiting_approval');
   });
+
+  it('builds from a custom buildContextPath directory for preprod testing and promotes to prod on approval', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dli-custom-dir-'));
+    const customDir = path.join(tmpRoot, 'custom-service-dir');
+    fs.mkdirSync(customDir);
+    fs.writeFileSync(path.join(customDir, 'Dockerfile'), 'FROM nginx:alpine\nEXPOSE 80\n');
+
+    const buildCalls: Array<{ tag: string; contextDir?: unknown }> = [];
+    const mockDocker = createMockDocker() as unknown as Record<string, unknown>;
+    mockDocker.buildImage = async (stream: NodeJS.ReadableStream, opts: { t: string }) => {
+      for await (const _chunk of stream) {
+        // consumed
+      }
+      buildCalls.push({ tag: opts.t });
+      const s = new PassThrough();
+      s.end(JSON.stringify({ stream: 'Successfully built\n' }) + '\n');
+      return s;
+    };
+    mockDocker.modem = {
+      followProgress: (stream: NodeJS.ReadableStream, onFinished: (err: Error | null) => void) => {
+        stream.on('data', () => {});
+        stream.on('end', () => onFinished(null));
+      },
+    };
+
+    const caddy = new MockCaddyClient();
+    ctx = await buildApp({
+      config: {
+        nodeEnv: 'test',
+        dbPath: ':memory:',
+        projectsRoot: tmpRoot,
+        bootstrapAdminEmail: 'admin@test.local',
+        bootstrapAdminPassword: 'SuperStrongPassword!1',
+        caddyAdminUrl: 'http://caddy:2019',
+        preprodSoakSeconds: 0,
+        tcpTriggerEnabled: false,
+      },
+      docker: mockDocker as unknown as Docker,
+      caddy,
+      probeRunner: { probeHttp: async () => ({ ok: true, status: 200, body: 'OK' }) },
+      startBackgroundWorkers: false,
+    });
+
+    try {
+      const loginRes = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { email: 'admin@test.local', password: 'SuperStrongPassword!1' },
+      });
+      const adminCookie = extractCookie(loginRes.headers['set-cookie'], 'dli_access');
+
+      await ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/projects',
+        headers: { cookie: adminCookie },
+        payload: {
+          slug: 'manual-app',
+          name: 'Manual App',
+          prodPort: 8082,
+          preprodPort: 9082,
+        },
+      });
+
+      const trigRes = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/deployments',
+        headers: { cookie: adminCookie },
+        payload: {
+          projectSlug: 'manual-app',
+          imageRef: 'manual-app:preprod',
+          buildContextPath: 'custom-service-dir',
+          buildFromWorkspace: true,
+        },
+      });
+      expect(trigRes.statusCode).toBe(202);
+      const { deploymentId } = trigRes.json() as { deploymentId: string };
+
+      await new Promise((r) => setTimeout(r, 150));
+
+      expect(buildCalls).toEqual([{ tag: 'manual-app:preprod' }]);
+      const depGet = await ctx.app.inject({
+        method: 'GET',
+        url: `/api/v1/deployments/${deploymentId}`,
+        headers: { cookie: adminCookie },
+      });
+      expect(depGet.statusCode).toBe(200);
+      const { deployment } = depGet.json() as { deployment: { status: string; buildContext: string } };
+      expect(deployment.status).toBe('awaiting_approval');
+      expect(deployment.buildContext).toBe('custom-service-dir');
+
+      const buildEvent = ctx.engine
+        .getEventsSince(deploymentId, 0)
+        .find((e) => e.eventType === 'preprod.building');
+      expect(buildEvent).toBeDefined();
+      expect((buildEvent!.payload as Record<string, unknown>).contextDir).toBe(customDir);
+
+      // Promote tested preprod build to prod
+      const approveRes = await ctx.app.inject({
+        method: 'POST',
+        url: `/api/v1/deployments/${deploymentId}/approve`,
+        headers: { cookie: adminCookie },
+        payload: {},
+      });
+      expect(approveRes.statusCode).toBe(200);
+      expect(caddy.routes.get('dli_manual-app_prod')?.upstreamHost).toBe('dli-manual-app-blue');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('fails fast with a clear error when custom buildContextPath does not exist', async () => {
+    const mockDocker = createMockDocker() as unknown as Record<string, unknown>;
+    let pullCalled = false;
+    mockDocker.pull = async () => {
+      pullCalled = true;
+      throw new Error('Should not pull');
+    };
+
+    ctx = await buildApp({
+      config: {
+        nodeEnv: 'test',
+        dbPath: ':memory:',
+        projectsRoot: '/nonexistent-dli-projects-root',
+        bootstrapAdminEmail: 'admin@test.local',
+        bootstrapAdminPassword: 'SuperStrongPassword!1',
+        caddyAdminUrl: 'http://caddy:2019',
+        preprodSoakSeconds: 0,
+        tcpTriggerEnabled: false,
+      },
+      docker: mockDocker as unknown as Docker,
+      caddy: new MockCaddyClient(),
+      probeRunner: { probeHttp: async () => ({ ok: true, status: 200, body: 'OK' }) },
+      startBackgroundWorkers: false,
+    });
+
+    const loginRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: 'admin@test.local', password: 'SuperStrongPassword!1' },
+    });
+    const adminCookie = extractCookie(loginRes.headers['set-cookie'], 'dli_access');
+
+    await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/projects',
+      headers: { cookie: adminCookie },
+      payload: {
+        slug: 'bad-dir-app',
+        name: 'Bad Dir App',
+        prodPort: 8083,
+        preprodPort: 9083,
+      },
+    });
+
+    const dep = await ctx.engine.triggerDeployment({
+      projectSlug: 'bad-dir-app',
+      imageRef: 'bad-dir-app:v1',
+      buildContextPath: '/does/not/exist/anywhere',
+      buildFromWorkspace: true,
+      triggeredBy: 'user:admin@test.local',
+      triggerChannel: 'ui',
+    });
+
+    await new Promise((r) => setTimeout(r, 150));
+
+    expect(pullCalled).toBe(false);
+    const updated = ctx.engine.getDeployment(dep.id)!;
+    expect(updated.status).toBe('failed');
+    expect(updated.error_message).toContain("Build directory path '/does/not/exist/anywhere' was not found");
+  });
 });
