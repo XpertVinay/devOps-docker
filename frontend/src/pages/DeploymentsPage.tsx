@@ -10,10 +10,19 @@ import {
   ShieldAlert,
   Sparkles,
   FileCode2,
+  ShieldCheck,
+  AlertTriangle,
+  Copy,
+  Check,
   X,
 } from 'lucide-react';
-import { apiFetch } from '../lib/api';
-import type { DeploymentItem, ProjectItem, UserRole } from '../types';
+import { apiFetch, formatBytes } from '../lib/api';
+import type {
+  BuildPathVerificationResult,
+  DeploymentItem,
+  ProjectItem,
+  UserRole,
+} from '../types';
 
 interface Props {
   role: UserRole;
@@ -69,6 +78,11 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
     smokeCmd: '',
     buildFromWorkspace: true,
   });
+  const [verifyingPath, setVerifyingPath] = useState(false);
+  const [pathVerifyError, setPathVerifyError] = useState<string | null>(null);
+  const [pathVerification, setPathVerification] = useState<BuildPathVerificationResult | null>(null);
+  const [enforceChecksum, setEnforceChecksum] = useState(true);
+  const [copiedHashKey, setCopiedHashKey] = useState<string | null>(null);
 
   const selectedProject = projects.find((p) => p.slug === triggerForm.projectSlug);
   const hasBuildSource = Boolean(triggerForm.buildContextPath.trim() || selectedProject?.buildContext);
@@ -199,9 +213,49 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
     }
   };
 
+  const verifyBuildDirectoryPath = async (overridePath?: string) => {
+    const targetPath = (overridePath ?? triggerForm.buildContextPath).trim();
+    if (!targetPath) return;
+    setVerifyingPath(true);
+    setPathVerifyError(null);
+    try {
+      const res = await apiFetch<{ verification: BuildPathVerificationResult }>(
+        '/api/v1/deployments/verify-path',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            buildContextPath: targetPath,
+            projectSlug: triggerForm.projectSlug || undefined,
+          }),
+        },
+      );
+      setPathVerification(res.verification);
+      setEnforceChecksum(res.verification.valid);
+    } catch (err) {
+      setPathVerification(null);
+      setPathVerifyError(err instanceof Error ? err.message : 'Path verification failed');
+    } finally {
+      setVerifyingPath(false);
+    }
+  };
+
+  const copyChecksum = (key: string, value: string) => {
+    navigator.clipboard?.writeText(value).catch(() => {});
+    setCopiedHashKey(key);
+    setTimeout(() => setCopiedHashKey((cur) => (cur === key ? null : cur)), 1500);
+  };
+
   const triggerDeploy = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    const shouldEnforce =
+      Boolean(
+        enforceChecksum &&
+          triggerForm.buildFromWorkspace &&
+          pathVerification?.valid &&
+          pathVerification.requestedPath === triggerForm.buildContextPath.trim() &&
+          pathVerification.checksums.contextChecksum,
+      );
     try {
       const res = await apiFetch<{ deploymentId: string }>('/api/v1/deployments', {
         method: 'POST',
@@ -212,9 +266,17 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
           gitSha: triggerForm.gitSha || undefined,
           smokeCmd: triggerForm.smokeCmd || undefined,
           buildFromWorkspace: triggerForm.buildFromWorkspace,
+          expectedContextChecksum: shouldEnforce
+            ? pathVerification?.checksums.contextChecksum || undefined
+            : undefined,
+          expectedConfigChecksum: shouldEnforce
+            ? pathVerification?.checksums.configChecksum || undefined
+            : undefined,
         }),
       });
       setShowTrigger(false);
+      setPathVerification(null);
+      setPathVerifyError(null);
       setSelectedDepId(res.deploymentId);
       await load();
     } catch (err) {
@@ -247,6 +309,8 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
                 const targetProj =
                   projects.find((p) => p.slug === triggerForm.projectSlug) || projects[0];
                 setTriggerForm((f) => ({ ...f, ...defaultTriggerValues(targetProj) }));
+                setPathVerification(null);
+                setPathVerifyError(null);
                 setShowTrigger(true);
               }}
               className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 px-3 py-1.5 text-xs font-semibold text-slate-950 cursor-pointer"
@@ -527,11 +591,19 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
         <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
           <form
             onSubmit={triggerDeploy}
-            className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4"
+            className="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-semibold text-white">Trigger Preprod Deployment</h3>
-              <button type="button" onClick={() => setShowTrigger(false)} className="text-slate-400 cursor-pointer">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowTrigger(false);
+                  setPathVerification(null);
+                  setPathVerifyError(null);
+                }}
+                className="text-slate-400 cursor-pointer"
+              >
                 <X className="h-5 w-5" />
               </button>
             </div>
@@ -548,6 +620,8 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
                       ...defaultTriggerValues(nextProj),
                       projectSlug: e.target.value,
                     }));
+                    setPathVerification(null);
+                    setPathVerifyError(null);
                   }}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
                 >
@@ -571,36 +645,253 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
                 <label className="block text-slate-400 mb-1">
                   Build Directory Path <span className="text-slate-500">(optional · Preprod test → Prod)</span>
                 </label>
-                <input
-                  value={triggerForm.buildContextPath}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    setTriggerForm((f) => ({
-                      ...f,
-                      buildContextPath: val,
-                      buildFromWorkspace: val.trim() ? true : Boolean(selectedProject?.buildContext),
-                    }));
-                  }}
-                  placeholder="/home/ubuntu/my-app or /projects/my-app"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white font-mono placeholder-slate-600"
-                />
+                <div className="flex items-center gap-2">
+                  <input
+                    value={triggerForm.buildContextPath}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setTriggerForm((f) => ({
+                        ...f,
+                        buildContextPath: val,
+                        buildFromWorkspace: val.trim() ? true : Boolean(selectedProject?.buildContext),
+                      }));
+                      setPathVerification(null);
+                      setPathVerifyError(null);
+                    }}
+                    placeholder="/home/ubuntu/my-app or /projects/my-app"
+                    className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white font-mono placeholder-slate-600"
+                  />
+                  {triggerForm.buildContextPath.trim() && (
+                    <button
+                      type="button"
+                      disabled={verifyingPath}
+                      onClick={() => verifyBuildDirectoryPath()}
+                      className="inline-flex items-center gap-1.5 shrink-0 rounded-lg border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 disabled:opacity-50 px-3 py-2 text-xs font-medium text-sky-300 cursor-pointer"
+                    >
+                      <ShieldCheck className={`h-3.5 w-3.5 ${verifyingPath ? 'animate-pulse' : ''}`} />
+                      {verifyingPath ? 'Verifying...' : 'Verify Path'}
+                    </button>
+                  )}
+                </div>
                 <p className="text-[11px] text-slate-500 mt-1">
                   Server path containing the Dockerfile or docker-compose.yml (even outside <code>PROJECTS_ROOT</code>) to build &amp; test in Preprod before promoting to Prod.
                 </p>
                 {!triggerForm.buildContextPath.trim() && selectedProject?.configPath && (
                   <button
                     type="button"
-                    onClick={() =>
+                    onClick={() => {
+                      const nextPath = selectedProject.configPath || '';
                       setTriggerForm((f) => ({
                         ...f,
-                        buildContextPath: selectedProject.configPath || '',
+                        buildContextPath: nextPath,
                         buildFromWorkspace: true,
-                      }))
-                    }
+                      }));
+                      setPathVerification(null);
+                      setPathVerifyError(null);
+                    }}
                     className="mt-1.5 inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 px-2 py-1 text-[11px] font-mono text-sky-300 cursor-pointer"
                   >
                     Use detected path: {selectedProject.configPath}
                   </button>
+                )}
+
+                {pathVerifyError && (
+                  <div className="mt-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-300">
+                    {pathVerifyError}
+                  </div>
+                )}
+
+                {pathVerification && (
+                  <div
+                    className={`mt-2.5 rounded-xl border p-3 space-y-2.5 ${
+                      pathVerification.status === 'invalid'
+                        ? 'border-rose-500/40 bg-rose-950/25'
+                        : pathVerification.status === 'warnings'
+                          ? 'border-amber-500/40 bg-amber-950/20'
+                          : 'border-emerald-500/40 bg-emerald-950/20'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 font-semibold">
+                        {pathVerification.status === 'invalid' ? (
+                          <XCircle className="h-4 w-4 text-rose-400" />
+                        ) : pathVerification.status === 'warnings' ? (
+                          <AlertTriangle className="h-4 w-4 text-amber-400" />
+                        ) : (
+                          <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                        )}
+                        <span
+                          className={
+                            pathVerification.status === 'invalid'
+                              ? 'text-rose-200'
+                              : pathVerification.status === 'warnings'
+                                ? 'text-amber-200'
+                                : 'text-emerald-200'
+                          }
+                        >
+                          {pathVerification.status === 'invalid'
+                            ? 'Verification Failed'
+                            : pathVerification.status === 'warnings'
+                              ? 'Verified with Warnings'
+                              : 'Path & Config Verified'}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 text-[11px] font-mono text-slate-400">
+                        <span className="text-emerald-400">{pathVerification.summary.passed} pass</span>
+                        {pathVerification.summary.warnings > 0 && (
+                          <span className="text-amber-300">{pathVerification.summary.warnings} warn</span>
+                        )}
+                        {pathVerification.summary.failed > 0 && (
+                          <span className="text-rose-300">{pathVerification.summary.failed} fail</span>
+                        )}
+                      </div>
+                    </div>
+
+                    {pathVerification.resolvedTarget && (
+                      <div className="rounded-lg border border-slate-800/80 bg-slate-950/80 px-2.5 py-2 space-y-1 font-mono text-[11px] text-slate-300">
+                        <div className="flex flex-wrap gap-x-4 gap-y-0.5">
+                          <span>
+                            <span className="text-slate-500">Dockerfile:</span>{' '}
+                            {pathVerification.resolvedTarget.dockerfile}
+                          </span>
+                          {pathVerification.resolvedTarget.composeFile && (
+                            <span>
+                              <span className="text-slate-500">Compose:</span>{' '}
+                              {pathVerification.resolvedTarget.composeFile}
+                              {pathVerification.resolvedTarget.composeService
+                                ? ` (${pathVerification.resolvedTarget.composeService})`
+                                : ''}
+                            </span>
+                          )}
+                          {pathVerification.resolvedTarget.containerPort && (
+                            <span>
+                              <span className="text-slate-500">Port:</span>{' '}
+                              {pathVerification.resolvedTarget.containerPort}
+                            </span>
+                          )}
+                        </div>
+                        <div className="truncate text-slate-400" title={pathVerification.resolvedTarget.contextDir}>
+                          <span className="text-slate-500">Context:</span>{' '}
+                          {pathVerification.resolvedTarget.contextDir}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Checksums */}
+                    {(pathVerification.checksums.contextChecksum ||
+                      pathVerification.checksums.configChecksum) && (
+                      <div className="rounded-lg border border-slate-800/80 bg-slate-950/80 px-2.5 py-2 space-y-1.5 text-[11px]">
+                        <div className="flex items-center justify-between text-slate-400">
+                          <span className="font-semibold text-slate-300">SHA-256 Checksums</span>
+                          <span className="font-mono text-slate-500">
+                            {pathVerification.checksums.fileCount} files ·{' '}
+                            {formatBytes(pathVerification.checksums.totalSizeBytes)}
+                            {pathVerification.checksums.ignoredCount > 0
+                              ? ` · ${pathVerification.checksums.ignoredCount} ignored`
+                              : ''}
+                          </span>
+                        </div>
+                        {pathVerification.checksums.contextChecksum && (
+                          <div className="flex items-center justify-between gap-2 font-mono">
+                            <span className="text-slate-500 shrink-0">Context:</span>
+                            <span
+                              className="text-sky-300 truncate flex-1"
+                              title={pathVerification.checksums.contextChecksum}
+                            >
+                              {pathVerification.checksums.contextChecksum}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                copyChecksum('context', pathVerification.checksums.contextChecksum!)
+                              }
+                              className="text-slate-400 hover:text-white cursor-pointer shrink-0"
+                              title="Copy context SHA-256"
+                            >
+                              {copiedHashKey === 'context' ? (
+                                <Check className="h-3.5 w-3.5 text-emerald-400" />
+                              ) : (
+                                <Copy className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                          </div>
+                        )}
+                        {pathVerification.checksums.configChecksum && (
+                          <div className="flex items-center justify-between gap-2 font-mono">
+                            <span className="text-slate-500 shrink-0">Config:</span>
+                            <span
+                              className="text-indigo-300 truncate flex-1"
+                              title={pathVerification.checksums.configChecksum}
+                            >
+                              {pathVerification.checksums.configChecksum}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                copyChecksum('config', pathVerification.checksums.configChecksum!)
+                              }
+                              className="text-slate-400 hover:text-white cursor-pointer shrink-0"
+                              title="Copy config SHA-256"
+                            >
+                              {copiedHashKey === 'config' ? (
+                                <Check className="h-3.5 w-3.5 text-emerald-400" />
+                              ) : (
+                                <Copy className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                          </div>
+                        )}
+                        {pathVerification.checksums.files.length > 0 && (
+                          <div className="pt-1 border-t border-slate-800/80 space-y-0.5 font-mono text-[10px]">
+                            {pathVerification.checksums.files.map((f) => (
+                              <div key={`${f.role}-${f.path}`} className="flex items-center justify-between gap-2">
+                                <span className={f.exists ? 'text-slate-300 truncate' : 'text-rose-300 truncate'}>
+                                  {f.path}
+                                </span>
+                                <span className="text-slate-500 shrink-0">
+                                  {f.sha256 ? f.sha256.slice(0, 12) : 'missing'}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Checks list */}
+                    <div className="max-h-40 overflow-y-auto space-y-1.5 pr-0.5">
+                      {pathVerification.checks.map((chk) => (
+                        <div
+                          key={chk.id}
+                          className="flex items-start gap-2 rounded-lg border border-slate-800/70 bg-slate-950/60 px-2.5 py-1.5 text-[11px]"
+                        >
+                          {chk.status === 'fail' ? (
+                            <XCircle className="h-3.5 w-3.5 text-rose-400 shrink-0 mt-0.5" />
+                          ) : chk.status === 'warn' ? (
+                            <AlertTriangle className="h-3.5 w-3.5 text-amber-400 shrink-0 mt-0.5" />
+                          ) : (
+                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                          )}
+                          <div className="min-w-0">
+                            <div className="font-medium text-slate-200">{chk.title}</div>
+                            <div className="text-slate-400 break-words">{chk.detail}</div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {pathVerification.valid && pathVerification.checksums.contextChecksum && (
+                      <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer pt-0.5">
+                        <input
+                          type="checkbox"
+                          checked={enforceChecksum}
+                          onChange={(e) => setEnforceChecksum(e.target.checked)}
+                          className="rounded border-slate-700 bg-slate-950"
+                        />
+                        Enforce verified SHA-256 checksum on build (abort if directory changes)
+                      </label>
+                    )}
+                  </div>
                 )}
               </div>
               <div>
@@ -642,9 +933,12 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
             </div>
             <button
               type="submit"
-              className="w-full rounded-lg bg-sky-500 hover:bg-sky-400 py-2 text-sm font-semibold text-slate-950 cursor-pointer"
+              disabled={Boolean(pathVerification && !pathVerification.valid && triggerForm.buildFromWorkspace)}
+              className="w-full rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 disabled:cursor-not-allowed py-2 text-sm font-semibold text-slate-950 cursor-pointer"
             >
-              Launch Preprod & Stream SSE
+              {pathVerification && !pathVerification.valid && triggerForm.buildFromWorkspace
+                ? 'Fix Failed Path Checks Before Launching'
+                : 'Launch Preprod & Stream SSE'}
             </button>
           </form>
         </div>

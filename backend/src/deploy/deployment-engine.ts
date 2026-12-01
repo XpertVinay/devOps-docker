@@ -14,6 +14,16 @@ import type { CrashWatcher } from '../docker/crash-watcher.js';
 import type { LogManager } from '../docker/log-manager.js';
 import type { ProjectDiscoveryService } from '../docker/project-discovery.js';
 import type { CaddyAdminClient } from './caddy-admin.js';
+import {
+  interpolateEnv,
+  isExistingDir,
+  isExistingFile,
+  isIgnoredPath,
+  loadDockerignorePatterns,
+  parseDotEnvFile,
+  verifyResolvedBuildDirectory,
+  type BuildPathVerificationResult,
+} from './build-path-verifier.js';
 
 export type DeploymentStatus =
   | 'queued'
@@ -201,6 +211,8 @@ export class DeploymentEngine extends EventEmitter {
     smokeCmd?: string;
     buildFromWorkspace?: boolean;
     buildContextPath?: string;
+    expectedContextChecksum?: string;
+    expectedConfigChecksum?: string;
     triggeredBy: string;
     triggerChannel: 'https' | 'tcp' | 'ui';
     ip?: string;
@@ -260,6 +272,8 @@ export class DeploymentEngine extends EventEmitter {
         imageRef: params.imageRef,
         gitSha: params.gitSha,
         buildContextPath,
+        expectedContextChecksum: params.expectedContextChecksum || null,
+        expectedConfigChecksum: params.expectedConfigChecksum || null,
         channel: params.triggerChannel,
       },
       ip: params.ip,
@@ -283,6 +297,8 @@ export class DeploymentEngine extends EventEmitter {
       params.smokeCmd || project.smoke_cmd || undefined,
       params.buildFromWorkspace,
       buildContextPath || undefined,
+      params.expectedContextChecksum,
+      params.expectedConfigChecksum,
     ).catch(() => {});
 
     return this.getDeployment(deploymentId)!;
@@ -295,33 +311,12 @@ export class DeploymentEngine extends EventEmitter {
     }
   }
 
-  private loadDockerignorePatterns(contextDir: string): string[] {
-    const ignorePath = path.join(contextDir, '.dockerignore');
-    if (!fs.existsSync(ignorePath)) return ['.git'];
-    const lines = fs
-      .readFileSync(ignorePath, 'utf8')
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l && !l.startsWith('#') && !l.startsWith('!'));
-    if (!lines.includes('.git')) lines.push('.git');
-    return lines;
-  }
-
-  private isIgnoredPath(relPath: string, patterns: string[]): boolean {
-    const norm = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
-    for (const raw of patterns) {
-      const pat = raw.replace(/^\/+/, '').replace(/\/+$/, '');
-      if (!pat) continue;
-      if (norm === pat || norm.startsWith(`${pat}/`)) return true;
-      if (pat.includes('*')) {
-        const regex = new RegExp(
-          '^' + pat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$',
-        );
-        if (regex.test(norm) || regex.test(path.basename(norm))) return true;
-      }
-    }
-    return false;
-  }
+  private loadDockerignorePatterns = loadDockerignorePatterns;
+  private isIgnoredPath = isIgnoredPath;
+  private isExistingDir = isExistingDir;
+  private isExistingFile = isExistingFile;
+  private parseDotEnvFile = parseDotEnvFile;
+  private interpolateEnv = interpolateEnv;
 
   private createTarFromContext(contextDir: string): NodeJS.ReadableStream {
     const pack = tar.pack();
@@ -361,72 +356,33 @@ export class DeploymentEngine extends EventEmitter {
     return pack as unknown as NodeJS.ReadableStream;
   }
 
-  private isExistingDir(dirPath: string): boolean {
-    try {
-      return fs.existsSync(dirPath) && fs.statSync(dirPath).isDirectory();
-    } catch {
-      return false;
-    }
-  }
-
-  private isExistingFile(filePath: string): boolean {
-    try {
-      return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
-    } catch {
-      return false;
-    }
-  }
-
-  private resolveMappedPath(rawPath: string): string | null {
+  private resolveMappedPathWithMode(
+    rawPath: string,
+  ): { resolvedPath: string; mode: 'direct' | 'projects_root' } | null {
     if (this.isExistingDir(rawPath) || this.isExistingFile(rawPath)) {
-      return path.resolve(rawPath);
+      return { resolvedPath: path.resolve(rawPath), mode: 'direct' };
     }
     const root = this.config.projectsRoot;
     if (root && this.isExistingDir(root)) {
       if (!path.isAbsolute(rawPath)) {
         const relCandidate = path.resolve(root, rawPath);
         if (this.isExistingDir(relCandidate) || this.isExistingFile(relCandidate)) {
-          return relCandidate;
+          return { resolvedPath: relCandidate, mode: 'projects_root' };
         }
       }
       const segments = rawPath.split(/[\\/]+/).filter(Boolean);
       for (let i = 0; i < segments.length; i++) {
         const mappedCandidate = path.join(root, ...segments.slice(i));
         if (this.isExistingDir(mappedCandidate) || this.isExistingFile(mappedCandidate)) {
-          return mappedCandidate;
+          return { resolvedPath: mappedCandidate, mode: 'projects_root' };
         }
       }
     }
     return null;
   }
 
-  private parseDotEnvFile(filePath: string): Record<string, string> {
-    if (!this.isExistingFile(filePath)) return {};
-    const content = fs.readFileSync(filePath, 'utf8');
-    const vars: Record<string, string> = {};
-    for (const rawLine of content.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith('#')) continue;
-      const eqIdx = line.indexOf('=');
-      if (eqIdx === -1) continue;
-      const key = line.slice(0, eqIdx).trim();
-      let val = line.slice(eqIdx + 1).trim();
-      if (
-        (val.startsWith('"') && val.endsWith('"')) ||
-        (val.startsWith("'") && val.endsWith("'"))
-      ) {
-        val = val.slice(1, -1);
-      }
-      vars[key] = val;
-    }
-    return vars;
-  }
-
-  private interpolateEnv(value: string, envMap: Record<string, string>): string {
-    return value.replace(/\$\{([A-Za-z0-9_]+)(?::-([^}]*))?\}/g, (_m, key: string, fallback?: string) => {
-      if (envMap[key] !== undefined && envMap[key] !== '') return envMap[key];
-      return fallback ?? '';
-    });
+  private resolveMappedPath(rawPath: string): string | null {
+    return this.resolveMappedPathWithMode(rawPath)?.resolvedPath || null;
   }
 
   private async pickHostHelperImage(): Promise<string | null> {
@@ -1125,11 +1081,176 @@ export class DeploymentEngine extends EventEmitter {
     );
   }
 
+  async verifyBuildPath(params: {
+    buildContextPath: string;
+    projectSlug?: string;
+  }): Promise<BuildPathVerificationResult> {
+    const rawPath = params.buildContextPath.trim();
+    const project = params.projectSlug ? this.getProjectBySlug(params.projectSlug) : undefined;
+    const projectOrFallback: ProjectRow = project || {
+      id: 'verify-preview',
+      slug: params.projectSlug || 'app',
+      name: params.projectSlug || 'app',
+      prod_domain: null,
+      preprod_domain: null,
+      prod_port: 8100,
+      preprod_port: 9100,
+      container_port: 80,
+      healthcheck_path: '/',
+      smoke_cmd: null,
+      env_json: '{}',
+      volumes_json: '[]',
+      network_name: 'apps_proxy_net',
+      active_slot: null,
+      warm_slot: null,
+      active_deployment_id: null,
+      warm_deployment_id: null,
+      build_args_json: '{}',
+    };
+
+    if (!rawPath) {
+      return {
+        valid: false,
+        status: 'invalid',
+        requestedPath: rawPath,
+        resolvedPath: null,
+        resolutionMode: 'not_found',
+        resolvedTarget: null,
+        checksums: {
+          algorithm: 'sha256',
+          contextChecksum: null,
+          configChecksum: null,
+          fileCount: 0,
+          totalSizeBytes: 0,
+          ignoredCount: 0,
+          files: [],
+        },
+        checks: [
+          {
+            id: 'path-empty',
+            category: 'files',
+            status: 'fail',
+            title: 'Build Directory Path is empty',
+            detail: 'Enter a directory or Dockerfile path to verify.',
+          },
+        ],
+        summary: { passed: 0, warnings: 0, failed: 1 },
+        verifiedAt: new Date().toISOString(),
+      };
+    }
+
+    let resolvedPath: string | null = null;
+    let resolutionMode: 'direct' | 'projects_root' | 'docker_host_mount' = 'direct';
+    let cleanupDir: string | null = null;
+
+    try {
+      const local = this.resolveMappedPathWithMode(rawPath);
+      if (local) {
+        resolvedPath = local.resolvedPath;
+        resolutionMode = local.mode;
+      } else if (rawPath.startsWith('/')) {
+        const fromHost = await this.fetchHostContextViaDocker(rawPath);
+        if (fromHost) {
+          resolvedPath = fromHost.resolvedPath;
+          cleanupDir = fromHost.cleanupDir;
+          resolutionMode = 'docker_host_mount';
+        }
+      }
+
+      if (!resolvedPath) {
+        return {
+          valid: false,
+          status: 'invalid',
+          requestedPath: rawPath,
+          resolvedPath: null,
+          resolutionMode: 'not_found',
+          resolvedTarget: null,
+          checksums: {
+            algorithm: 'sha256',
+            contextChecksum: null,
+            configChecksum: null,
+            fileCount: 0,
+            totalSizeBytes: 0,
+            ignoredCount: 0,
+            files: [],
+          },
+          checks: [
+            {
+              id: 'path-not-found',
+              category: 'files',
+              status: 'fail',
+              title: 'Build path not found',
+              detail: `Build directory path '${rawPath}' was not found (checked direct path, under ${this.config.projectsRoot || 'PROJECTS_ROOT'}, and host Docker mount).`,
+            },
+          ],
+          summary: { passed: 0, warnings: 0, failed: 1 },
+          verifiedAt: new Date().toISOString(),
+        };
+      }
+
+      let target: { contextDir: string; dockerfile: string; buildArgs: Record<string, string> } | null = null;
+      let targetError: string | undefined;
+      try {
+        target = this.resolveBuildTarget(resolvedPath, projectOrFallback);
+      } catch (err) {
+        targetError = err instanceof Error ? err.message : 'Unable to resolve build target';
+      }
+
+      const runtimeDefaults = target
+        ? this.extractBuildDirRuntimeDefaults(
+            this.isExistingDir(resolvedPath) ? resolvedPath : target.contextDir,
+            projectOrFallback,
+            path.join(target.contextDir, target.dockerfile),
+          )
+        : undefined;
+
+      const result = verifyResolvedBuildDirectory({
+        requestedPath: rawPath,
+        resolvedPath,
+        resolutionMode,
+        project,
+        target,
+        targetError,
+        runtimeDefaults,
+      });
+
+      if (cleanupDir) {
+        const normalizedReq =
+          path.posix.normalize(rawPath.replace(/\\/g, '/')).replace(/\/+$/, '') || '/';
+        const baseLocalDir = this.isExistingFile(resolvedPath)
+          ? path.dirname(resolvedPath)
+          : resolvedPath;
+        result.resolvedPath = normalizedReq;
+        if (result.resolvedTarget && target) {
+          const relSub = path.relative(baseLocalDir, target.contextDir).replace(/\\/g, '/');
+          result.resolvedTarget.contextDir =
+            relSub && relSub !== '.'
+              ? path.posix.join(
+                  this.isExistingFile(resolvedPath)
+                    ? path.posix.dirname(normalizedReq)
+                    : normalizedReq,
+                  relSub,
+                )
+              : this.isExistingFile(resolvedPath)
+                ? path.posix.dirname(normalizedReq)
+                : normalizedReq;
+        }
+      }
+
+      return result;
+    } finally {
+      if (cleanupDir) {
+        fs.rmSync(cleanupDir, { recursive: true, force: true });
+      }
+    }
+  }
+
   private async buildProjectImage(
     deploymentId: string,
     project: ProjectRow,
     imageRef: string,
     resolvedContextDir?: string,
+    expectedChecksums?: { contextChecksum?: string; configChecksum?: string },
   ): Promise<{
     env: Record<string, string>;
     containerPort?: number;
@@ -1141,19 +1262,48 @@ export class DeploymentEngine extends EventEmitter {
       throw new Error(`Build context directory unavailable for '${project.slug}'`);
     }
 
-    const { contextDir, dockerfile, buildArgs } = this.resolveBuildTarget(rawContext, project);
+    const target = this.resolveBuildTarget(rawContext, project);
+    const { contextDir, dockerfile, buildArgs } = target;
     const runtimeDefaults = this.extractBuildDirRuntimeDefaults(
       this.isExistingDir(rawContext) ? rawContext : contextDir,
       project,
       path.join(contextDir, dockerfile),
     );
 
+    const verification = verifyResolvedBuildDirectory({
+      requestedPath: rawContext,
+      resolvedPath: rawContext,
+      resolutionMode: 'direct',
+      project,
+      target,
+      runtimeDefaults,
+    });
+
+    if (
+      expectedChecksums?.contextChecksum &&
+      verification.checksums.contextChecksum !== expectedChecksums.contextChecksum
+    ) {
+      throw new Error(
+        `Build context checksum mismatch: expected ${expectedChecksums.contextChecksum.slice(0, 12)}, got ${(verification.checksums.contextChecksum || 'none').slice(0, 12)}. Re-verify Build Directory Path before deploying.`,
+      );
+    }
+    if (
+      expectedChecksums?.configChecksum &&
+      verification.checksums.configChecksum !== expectedChecksums.configChecksum
+    ) {
+      throw new Error(
+        `Build config checksum mismatch: expected ${expectedChecksums.configChecksum.slice(0, 12)}, got ${(verification.checksums.configChecksum || 'none').slice(0, 12)}. Re-verify Build Directory Path before deploying.`,
+      );
+    }
+
     this.updateStatus(deploymentId, 'building');
     this.emitDeploymentEvent(deploymentId, 'preprod.building', {
       imageRef,
       contextDir,
       dockerfile,
-      message: `Building image ${imageRef} from ${dockerfile}...`,
+      contextChecksum: verification.checksums.contextChecksum,
+      configChecksum: verification.checksums.configChecksum,
+      message: `Building image ${imageRef} from ${dockerfile} (sha256:${(verification.checksums.contextChecksum || '').slice(0, 12)})...`,
     });
 
     const tarStream = this.createTarFromContext(contextDir);
@@ -1203,6 +1353,7 @@ export class DeploymentEngine extends EventEmitter {
     imageRef: string,
     buildFromWorkspace?: boolean,
     buildContextPath?: string,
+    expectedChecksums?: { contextChecksum?: string; configChecksum?: string },
   ): Promise<{
     imageRef: string;
     runtimeDefaults?: {
@@ -1236,6 +1387,7 @@ export class DeploymentEngine extends EventEmitter {
           project,
           imageRef,
           resolvedBuild.contextPath,
+          expectedChecksums,
         );
         return { imageRef, runtimeDefaults };
       }
@@ -1248,6 +1400,7 @@ export class DeploymentEngine extends EventEmitter {
           project,
           imageRef,
           resolvedBuild.contextPath,
+          expectedChecksums,
         );
         return { imageRef, runtimeDefaults };
       }
@@ -1324,6 +1477,8 @@ export class DeploymentEngine extends EventEmitter {
     smokeCmd?: string,
     buildFromWorkspace?: boolean,
     buildContextPath?: string,
+    expectedContextChecksum?: string,
+    expectedConfigChecksum?: string,
   ): Promise<void> {
     const targetSlot: 'blue' | 'green' = project.active_slot === 'blue' ? 'green' : 'blue';
     const containerName = `dli-${project.slug}-${targetSlot}`;
@@ -1336,6 +1491,10 @@ export class DeploymentEngine extends EventEmitter {
         imageRef,
         buildFromWorkspace,
         buildContextPath,
+        {
+          contextChecksum: expectedContextChecksum,
+          configChecksum: expectedConfigChecksum,
+        },
       );
 
       const resolvedContainerPort =

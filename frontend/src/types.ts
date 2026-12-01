@@ -151,3 +151,53 @@ export interface AuditLogItem {
   ip: string | null;
   createdAt: string;
 }
+
+export interface BuildPathVerificationCheck {
+  id: string;
+  category: 'files' | 'dockerfile' | 'compose' | 'runtime';
+  status: 'pass' | 'warn' | 'fail';
+  title: string;
+  detail: string;
+}
+
+export interface BuildPathFileChecksum {
+  path: string;
+  role: 'dockerfile' | 'compose' | 'dockerignore' | 'env' | 'env_example' | 'env_file';
+  exists: boolean;
+  sha256: string | null;
+  sizeBytes: number | null;
+}
+
+export interface BuildPathVerificationResult {
+  valid: boolean;
+  status: 'valid' | 'warnings' | 'invalid';
+  requestedPath: string;
+  resolvedPath: string | null;
+  resolutionMode: 'direct' | 'projects_root' | 'docker_host_mount' | 'not_found';
+  resolvedTarget: {
+    contextDir: string;
+    dockerfile: string;
+    composeFile: string | null;
+    composeService: string | null;
+    containerPort: number | null;
+    healthcheckPath: string | null;
+    workdir: string | null;
+    startupCmd: string | null;
+  } | null;
+  checksums: {
+    algorithm: 'sha256';
+    contextChecksum: string | null;
+    configChecksum: string | null;
+    fileCount: number;
+    totalSizeBytes: number;
+    ignoredCount: number;
+    files: BuildPathFileChecksum[];
+  };
+  checks: BuildPathVerificationCheck[];
+  summary: {
+    passed: number;
+    warnings: number;
+    failed: number;
+  };
+  verifiedAt: string;
+}

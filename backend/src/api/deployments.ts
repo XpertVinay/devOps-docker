@@ -49,7 +49,33 @@ export function registerDeploymentRoutes(
     smokeCmd: z.string().optional(),
     buildFromWorkspace: z.boolean().optional(),
     buildContextPath: z.string().optional(),
+    expectedContextChecksum: z.string().optional(),
+    expectedConfigChecksum: z.string().optional(),
   });
+
+  const verifyPathSchema = z.object({
+    buildContextPath: z.string(),
+    projectSlug: z.string().optional(),
+  });
+
+  app.post(
+    '/api/v1/deployments/verify-path',
+    { preHandler: [guards.requireUser(['admin', 'operator'])] },
+    async (request, reply) => {
+      const body = verifyPathSchema.parse(request.body);
+      try {
+        const verification = await engine.verifyBuildPath({
+          buildContextPath: body.buildContextPath,
+          projectSlug: body.projectSlug,
+        });
+        return { verification };
+      } catch (err) {
+        return reply.code(400).send({
+          error: err instanceof Error ? err.message : 'Failed to verify build directory path',
+        });
+      }
+    },
+  );
 
   app.get('/api/v1/deployments', { preHandler: [guards.requireUser()] }, async (request) => {
     const q = request.query as { projectId?: string; status?: string; limit?: string };
@@ -136,6 +162,8 @@ export function registerDeploymentRoutes(
           smokeCmd: body.smokeCmd,
           buildFromWorkspace: body.buildFromWorkspace,
           buildContextPath: body.buildContextPath,
+          expectedContextChecksum: body.expectedContextChecksum,
+          expectedConfigChecksum: body.expectedConfigChecksum,
           triggeredBy,
           triggerChannel,
           ip: request.ip,
