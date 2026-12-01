@@ -1,29 +1,63 @@
-name: Build & Trigger Zero-Downtime Preprod Deployment
+name: DockerOps Control Plane CI
 
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
 
 jobs:
-  deploy-preprod:
+  ci:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Build image locally from docker-compose.yml (no GHCR push/pull)
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck backend & frontend
+        run: npm run typecheck
+
+      - name: Run test suite
+        run: npm test
+
+      - name: Build frontend & backend
+        run: npm run build
+
+      - name: Validate & build Docker Compose stack
         run: |
+          cp -n .env.example .env || true
+          docker compose config -q
           docker compose build
-          IMAGE="${{ vars.PROJECT_SLUG || 'crm-b2b-b2c' }}:${{ github.sha }}"
-          echo "IMAGE_REF=$IMAGE" >> "$GITHUB_ENV"
 
-      - name: Trigger Preprod local workspace build & stream SSE validation status
-        env:
-          DLI_URL: ${{ secrets.DLI_URL }}
-          DLI_API_KEY_ID: ${{ secrets.DLI_API_KEY_ID }}
-          DLI_API_SECRET: ${{ secrets.DLI_API_SECRET }}
-          PROJECT_SLUG: ${{ vars.PROJECT_SLUG || 'crm-b2b-b2c' }}
-          GIT_SHA: ${{ github.sha }}
-          BUILD_FROM_WORKSPACE: "true"
+      - name: Smoke test control-plane & Caddy health endpoints
         run: |
-          chmod +x ./examples/ci-trigger.sh
-          ./examples/ci-trigger.sh
+          docker compose up -d
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:3001/api/health >/dev/null && curl -fsS http://localhost/api/health >/dev/null; then
+              echo "Control plane and Caddy are healthy."
+              curl -fsS http://localhost:3001/api/health
+              echo ""
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Control plane or Caddy failed to become healthy."
+          exit 1
+
+      - name: Dump logs on failure
+        if: failure()
+        run: |
+          docker compose ps
+          docker compose logs --no-color --tail=100
+
+      - name: Tear down Docker Compose stack
+        if: always()
+        run: docker compose down -v --remove-orphans
