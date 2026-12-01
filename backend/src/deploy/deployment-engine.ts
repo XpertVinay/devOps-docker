@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import tar from 'tar-stream';
+import YAML from 'yaml';
 import type Docker from 'dockerode';
 import type { AppConfig } from '../config.js';
 import type { DbInstance } from '../db/schema.js';
@@ -365,29 +366,44 @@ export class DeploymentEngine extends EventEmitter {
     }
   }
 
+  private isExistingFile(filePath: string): boolean {
+    try {
+      return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+    } catch {
+      return false;
+    }
+  }
+
+  private resolveMappedPath(rawPath: string): string | null {
+    if (this.isExistingDir(rawPath) || this.isExistingFile(rawPath)) {
+      return path.resolve(rawPath);
+    }
+    const root = this.config.projectsRoot;
+    if (root && this.isExistingDir(root)) {
+      if (!path.isAbsolute(rawPath)) {
+        const relCandidate = path.resolve(root, rawPath);
+        if (this.isExistingDir(relCandidate) || this.isExistingFile(relCandidate)) {
+          return relCandidate;
+        }
+      }
+      const segments = rawPath.split(/[\\/]+/).filter(Boolean);
+      for (let i = 0; i < segments.length; i++) {
+        const mappedCandidate = path.join(root, ...segments.slice(i));
+        if (this.isExistingDir(mappedCandidate) || this.isExistingFile(mappedCandidate)) {
+          return mappedCandidate;
+        }
+      }
+    }
+    return null;
+  }
+
   private resolveBuildContext(project: ProjectRow, overridePath?: string | null): string | null {
     const root = this.config.projectsRoot;
     const rawOverride = overridePath?.trim();
 
     if (rawOverride) {
-      if (this.isExistingDir(rawOverride)) {
-        return path.resolve(rawOverride);
-      }
-      if (root && this.isExistingDir(root)) {
-        if (!path.isAbsolute(rawOverride)) {
-          const relCandidate = path.resolve(root, rawOverride);
-          if (this.isExistingDir(relCandidate)) {
-            return relCandidate;
-          }
-        }
-        const segments = rawOverride.split(/[\\/]+/).filter(Boolean);
-        for (let i = 0; i < segments.length; i++) {
-          const mappedCandidate = path.join(root, ...segments.slice(i));
-          if (this.isExistingDir(mappedCandidate)) {
-            return mappedCandidate;
-          }
-        }
-      }
+      const resolved = this.resolveMappedPath(rawOverride);
+      if (resolved) return resolved;
       throw new Error(
         `Build directory path '${rawOverride}' was not found (checked direct path and under ${root || 'PROJECTS_ROOT'}). Ensure the directory exists or is mounted under PROJECTS_HOST_PATH.`,
       );
@@ -426,27 +442,213 @@ export class DeploymentEngine extends EventEmitter {
     return null;
   }
 
+  private findDockerfileInDir(dirPath: string): string | null {
+    if (this.isExistingFile(path.join(dirPath, 'Dockerfile'))) {
+      return 'Dockerfile';
+    }
+    try {
+      const files = fs
+        .readdirSync(dirPath, { withFileTypes: true })
+        .filter((e) => e.isFile())
+        .map((e) => e.name)
+        .filter((name) => /^dockerfile(\..+)?$/i.test(name) || /\.dockerfile$/i.test(name));
+      if (files.length === 0) return null;
+      const preferred = [
+        /^dockerfile\.prod(uction)?$/i,
+        /^dockerfile\.api$/i,
+        /^dockerfile\.web$/i,
+        /^dockerfile\.app$/i,
+      ];
+      for (const pat of preferred) {
+        const hit = files.find((f) => pat.test(f));
+        if (hit) return hit;
+      }
+      return files.sort()[0];
+    } catch {
+      return null;
+    }
+  }
+
+  private resolveComposeBuildTarget(
+    baseDir: string,
+    project: ProjectRow,
+  ): { contextDir: string; dockerfile: string; buildArgs: Record<string, string> } | null {
+    const composeName = ['docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml'].find((f) =>
+      this.isExistingFile(path.join(baseDir, f)),
+    );
+    if (!composeName) return null;
+
+    try {
+      const parsed = YAML.parse(fs.readFileSync(path.join(baseDir, composeName), 'utf8')) as {
+        services?: Record<string, Record<string, unknown>>;
+      } | null;
+      if (!parsed?.services) return null;
+
+      const buildEntries = Object.entries(parsed.services).filter(([, svc]) => Boolean(svc?.build));
+      if (buildEntries.length === 0) return null;
+
+      const preferredNames = ['web', 'app', 'api', 'server', 'backend', 'frontend'];
+      const picked =
+        buildEntries.find(([name]) => preferredNames.includes(name.toLowerCase())) ||
+        buildEntries.find(([name]) => name.toLowerCase().includes(project.slug.toLowerCase())) ||
+        buildEntries.find(([, svc]) => Array.isArray(svc.ports) && svc.ports.length > 0) ||
+        buildEntries[0];
+
+      const [, svc] = picked;
+      let ctx = baseDir;
+      let df = 'Dockerfile';
+      const extraArgs: Record<string, string> = {};
+
+      if (typeof svc.build === 'string') {
+        ctx = path.resolve(baseDir, svc.build);
+      } else if (svc.build && typeof svc.build === 'object') {
+        const b = svc.build as {
+          context?: string;
+          dockerfile?: string;
+          args?: Record<string, unknown> | string[];
+        };
+        ctx = path.resolve(baseDir, b.context || '.');
+        df = b.dockerfile || 'Dockerfile';
+        if (b.args && typeof b.args === 'object') {
+          if (Array.isArray(b.args)) {
+            for (const item of b.args) {
+              const s = String(item);
+              const idx = s.indexOf('=');
+              if (idx > 0) extraArgs[s.slice(0, idx)] = s.slice(idx + 1);
+            }
+          } else {
+            for (const [k, v] of Object.entries(b.args)) {
+              extraArgs[k] = String(v ?? '');
+            }
+          }
+        }
+      }
+
+      if (this.isExistingDir(ctx) && this.isExistingFile(path.join(ctx, df))) {
+        return { contextDir: ctx, dockerfile: df, buildArgs: extraArgs };
+      }
+      // If compose build.dockerfile wasn't found directly, check alternative Dockerfile names in ctx
+      if (this.isExistingDir(ctx)) {
+        const alt = this.findDockerfileInDir(ctx);
+        if (alt) return { contextDir: ctx, dockerfile: alt, buildArgs: extraArgs };
+      }
+    } catch {
+      // Ignore malformed compose YAML
+    }
+    return null;
+  }
+
+  private resolveBuildTarget(
+    rawResolvedPath: string,
+    project: ProjectRow,
+  ): { contextDir: string; dockerfile: string; buildArgs: Record<string, string> } {
+    const projectArgs = JSON.parse(project.build_args_json || '{}') as Record<string, string>;
+
+    // Allow passing a direct path to a Dockerfile (e.g. /projects/RAG-Pipe/Dockerfile.api)
+    if (this.isExistingFile(rawResolvedPath)) {
+      return {
+        contextDir: path.dirname(rawResolvedPath),
+        dockerfile: path.basename(rawResolvedPath),
+        buildArgs: projectArgs,
+      };
+    }
+
+    if (!this.isExistingDir(rawResolvedPath)) {
+      throw new Error(`Build context directory unavailable for '${project.slug}'`);
+    }
+
+    // 1. Respect explicit project.build_dockerfile when building from project's own context or when present
+    if (
+      project.build_dockerfile &&
+      (rawResolvedPath === project.build_context ||
+        this.isExistingFile(path.join(rawResolvedPath, project.build_dockerfile)))
+    ) {
+      if (this.isExistingFile(path.join(rawResolvedPath, project.build_dockerfile))) {
+        return {
+          contextDir: rawResolvedPath,
+          dockerfile: project.build_dockerfile,
+          buildArgs: projectArgs,
+        };
+      }
+    }
+
+    // 2. Standard root Dockerfile
+    if (this.isExistingFile(path.join(rawResolvedPath, 'Dockerfile'))) {
+      return { contextDir: rawResolvedPath, dockerfile: 'Dockerfile', buildArgs: projectArgs };
+    }
+
+    // 3. docker-compose.yml / compose.yml build target (handles build.context + build.dockerfile)
+    const composeTarget = this.resolveComposeBuildTarget(rawResolvedPath, project);
+    if (composeTarget) {
+      return {
+        contextDir: composeTarget.contextDir,
+        dockerfile: composeTarget.dockerfile,
+        buildArgs: { ...projectArgs, ...composeTarget.buildArgs },
+      };
+    }
+
+    // 4. Variant Dockerfile at directory root (e.g. Dockerfile.prod, Dockerfile.api)
+    const rootVariant = this.findDockerfileInDir(rawResolvedPath);
+    if (rootVariant) {
+      return { contextDir: rawResolvedPath, dockerfile: rootVariant, buildArgs: projectArgs };
+    }
+
+    // 5. Subdirectory Dockerfile (e.g. /projects/RAG-Pipe/api/Dockerfile)
+    const skipDirs = new Set(['.git', 'node_modules', 'dist', 'build', 'vendor', '__pycache__', '.venv', 'venv']);
+    const preferredSubdirs = ['api', 'app', 'web', 'server', 'backend', 'frontend', 'service'];
+    try {
+      const subdirs = fs
+        .readdirSync(rawResolvedPath, { withFileTypes: true })
+        .filter((e) => e.isDirectory() && !e.name.startsWith('.') && !skipDirs.has(e.name))
+        .map((e) => e.name)
+        .sort((a, b) => {
+          const ia = preferredSubdirs.indexOf(a.toLowerCase());
+          const ib = preferredSubdirs.indexOf(b.toLowerCase());
+          if (ia !== -1 && ib !== -1) return ia - ib;
+          if (ia !== -1) return -1;
+          if (ib !== -1) return 1;
+          return a.localeCompare(b);
+        });
+
+      for (const sub of subdirs) {
+        const subPath = path.join(rawResolvedPath, sub);
+        const subDf = this.findDockerfileInDir(subPath);
+        if (subDf) {
+          return { contextDir: subPath, dockerfile: subDf, buildArgs: projectArgs };
+        }
+      }
+    } catch {
+      // Ignore unreadable subdirs
+    }
+
+    let entriesPreview = '';
+    try {
+      const list = fs
+        .readdirSync(rawResolvedPath)
+        .filter((n) => !n.startsWith('.'))
+        .slice(0, 12);
+      if (list.length > 0) entriesPreview = ` (found: ${list.join(', ')})`;
+    } catch {
+      // ignore
+    }
+
+    throw new Error(
+      `No Dockerfile found in build directory '${rawResolvedPath}'${entriesPreview}. Point Build Directory Path to the subdirectory containing a Dockerfile or add a Dockerfile / docker-compose.yml build config.`,
+    );
+  }
+
   private async buildProjectImage(
     deploymentId: string,
     project: ProjectRow,
     imageRef: string,
     resolvedContextDir?: string,
   ): Promise<void> {
-    const contextDir = resolvedContextDir || this.resolveBuildContext(project);
-    if (!contextDir || !this.isExistingDir(contextDir)) {
+    const rawContext = resolvedContextDir || this.resolveBuildContext(project);
+    if (!rawContext) {
       throw new Error(`Build context directory unavailable for '${project.slug}'`);
     }
 
-    const dockerfile =
-      project.build_dockerfile &&
-      (contextDir === project.build_context ||
-        fs.existsSync(path.join(contextDir, project.build_dockerfile)))
-        ? project.build_dockerfile
-        : 'Dockerfile';
-    if (!fs.existsSync(path.join(contextDir, dockerfile))) {
-      throw new Error(`Dockerfile '${dockerfile}' not found in build directory '${contextDir}'`);
-    }
-    const buildArgs = JSON.parse(project.build_args_json || '{}') as Record<string, string>;
+    const { contextDir, dockerfile, buildArgs } = this.resolveBuildTarget(rawContext, project);
 
     this.updateStatus(deploymentId, 'building');
     this.emitDeploymentEvent(deploymentId, 'preprod.building', {

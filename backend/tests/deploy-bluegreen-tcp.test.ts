@@ -779,4 +779,117 @@ describe('Zero-Downtime Preprod -> Approval -> Prod & Quick Rollback + TCP/SSE',
     expect(updated.status).toBe('failed');
     expect(updated.error_message).toContain("Build directory path '/does/not/exist/anywhere' was not found");
   });
+
+  it('resolves docker-compose build.context/dockerfile and nested subdirectory Dockerfiles when root Dockerfile is absent', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dli-nested-df-'));
+    const composeProjDir = path.join(tmpRoot, 'RAG-Pipe');
+    const apiDir = path.join(composeProjDir, 'api');
+    fs.mkdirSync(apiDir, { recursive: true });
+    fs.writeFileSync(path.join(apiDir, 'Dockerfile.api'), 'FROM python:3.12-slim\nEXPOSE 8000\n');
+    fs.writeFileSync(
+      path.join(composeProjDir, 'docker-compose.yml'),
+      `services:
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile.api
+    ports:
+      - "8000:8000"
+`,
+    );
+
+    const subdirOnlyDir = path.join(tmpRoot, 'subdir-only-app');
+    const backendDir = path.join(subdirOnlyDir, 'backend');
+    fs.mkdirSync(backendDir, { recursive: true });
+    fs.writeFileSync(path.join(backendDir, 'Dockerfile'), 'FROM node:22-alpine\nEXPOSE 3000\n');
+
+    const buildCalls: Array<{ tag: string; dockerfile: string }> = [];
+    const mockDocker = createMockDocker() as unknown as Record<string, unknown>;
+    mockDocker.buildImage = async (
+      stream: NodeJS.ReadableStream,
+      opts: { t: string; dockerfile: string },
+    ) => {
+      for await (const _chunk of stream) {
+        // consumed
+      }
+      buildCalls.push({ tag: opts.t, dockerfile: opts.dockerfile });
+      const s = new PassThrough();
+      s.end(JSON.stringify({ stream: 'Successfully built\n' }) + '\n');
+      return s;
+    };
+    mockDocker.modem = {
+      followProgress: (stream: NodeJS.ReadableStream, onFinished: (err: Error | null) => void) => {
+        stream.on('data', () => {});
+        stream.on('end', () => onFinished(null));
+      },
+    };
+
+    ctx = await buildApp({
+      config: {
+        nodeEnv: 'test',
+        dbPath: ':memory:',
+        projectsRoot: tmpRoot,
+        bootstrapAdminEmail: 'admin@test.local',
+        bootstrapAdminPassword: 'SuperStrongPassword!1',
+        caddyAdminUrl: 'http://caddy:2019',
+        preprodSoakSeconds: 0,
+        tcpTriggerEnabled: false,
+      },
+      docker: mockDocker as unknown as Docker,
+      caddy: new MockCaddyClient(),
+      probeRunner: { probeHttp: async () => ({ ok: true, status: 200, body: 'OK' }) },
+      startBackgroundWorkers: false,
+    });
+
+    try {
+      const loginRes = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { email: 'admin@test.local', password: 'SuperStrongPassword!1' },
+      });
+      const adminCookie = extractCookie(loginRes.headers['set-cookie'], 'dli_access');
+
+      await ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/projects',
+        headers: { cookie: adminCookie },
+        payload: { slug: 'rag-compose', name: 'RAG Compose', prodPort: 8084, preprodPort: 9084 },
+      });
+      await ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/projects',
+        headers: { cookie: adminCookie },
+        payload: { slug: 'subdir-app', name: 'Subdir App', prodPort: 8085, preprodPort: 9085 },
+      });
+
+      const dep1 = await ctx.engine.triggerDeployment({
+        projectSlug: 'rag-compose',
+        imageRef: 'rag-compose:preprod',
+        buildContextPath: '/projects/RAG-Pipe',
+        buildFromWorkspace: true,
+        triggeredBy: 'user:admin@test.local',
+        triggerChannel: 'ui',
+      });
+
+      const dep2 = await ctx.engine.triggerDeployment({
+        projectSlug: 'subdir-app',
+        imageRef: 'subdir-app:preprod',
+        buildContextPath: 'subdir-only-app',
+        buildFromWorkspace: true,
+        triggeredBy: 'user:admin@test.local',
+        triggerChannel: 'ui',
+      });
+
+      await new Promise((r) => setTimeout(r, 200));
+
+      expect(ctx.engine.getDeployment(dep1.id)!.status).toBe('awaiting_approval');
+      expect(ctx.engine.getDeployment(dep2.id)!.status).toBe('awaiting_approval');
+      expect(buildCalls).toEqual([
+        { tag: 'rag-compose:preprod', dockerfile: 'Dockerfile.api' },
+        { tag: 'subdir-app:preprod', dockerfile: 'Dockerfile' },
+      ]);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });
