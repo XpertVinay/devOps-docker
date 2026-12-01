@@ -213,4 +213,53 @@ describe('Auto Project Discovery & Initial Project Name Container Grouping', () 
       }),
     );
   });
+
+  it('maps host working_dir labels from running containers into projectsRoot', async () => {
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dli-mapped-'));
+    const repoDir = path.join(tmpRoot, 'host-app-dir');
+    fs.mkdirSync(repoDir);
+    fs.writeFileSync(path.join(repoDir, 'Dockerfile'), 'FROM node:22-alpine\nEXPOSE 3000\n');
+
+    const mockDocker = {
+      listContainers: async () => [
+        {
+          Id: '9999999999999999',
+          Names: ['/hostapp_web_1'],
+          Image: 'hostapp:latest',
+          ImageID: 'sha256:9',
+          State: 'running',
+          Status: 'Up 1 hour',
+          Created: 1700000000,
+          Ports: [{ PrivatePort: 3000, PublicPort: 8089, Type: 'tcp' }],
+          Labels: {
+            'com.docker.compose.project': 'hostapp',
+            'com.docker.compose.project.working_dir': '/some/host/only/path/host-app-dir',
+          },
+          Mounts: [],
+          NetworkSettings: { Networks: {} },
+        },
+      ],
+    } as unknown as Docker;
+
+    ctx = await buildApp({
+      config: {
+        nodeEnv: 'test',
+        dbPath: ':memory:',
+        projectsRoot: tmpRoot,
+        bootstrapAdminEmail: 'admin@test.local',
+        bootstrapAdminPassword: 'SuperStrongPassword!1',
+        tcpTriggerEnabled: false,
+      },
+      docker: mockDocker,
+      startBackgroundWorkers: false,
+    });
+
+    await ctx.discovery.syncProjects();
+    const row = ctx.db.prepare(`SELECT slug, build_context FROM projects WHERE slug = 'host-app-dir'`).get() as {
+      slug: string;
+      build_context: string | null;
+    };
+    expect(row).toBeDefined();
+    expect(row.build_context).toBe(repoDir);
+  });
 });

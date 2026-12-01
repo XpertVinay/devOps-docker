@@ -412,4 +412,135 @@ describe('Zero-Downtime Preprod -> Approval -> Prod & Quick Rollback + TCP/SSE',
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('builds on the server without calling docker.pull when buildFromWorkspace is omitted for workspace projects', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dli-nobuildflag-'));
+    const appDir = path.join(tmpRoot, 'local-app');
+    fs.mkdirSync(appDir);
+    fs.writeFileSync(path.join(appDir, 'Dockerfile'), 'FROM nginx:alpine\nEXPOSE 80\n');
+
+    let pullCalled = false;
+    const buildCalls: string[] = [];
+    const mockDocker = createMockDocker() as unknown as Record<string, unknown>;
+    mockDocker.pull = async () => {
+      pullCalled = true;
+      throw new Error('Should not pull from registry');
+    };
+    mockDocker.buildImage = async (stream: NodeJS.ReadableStream, opts: { t: string }) => {
+      for await (const _chunk of stream) {
+        // consumed
+      }
+      buildCalls.push(opts.t);
+      const s = new PassThrough();
+      s.end(JSON.stringify({ stream: 'Successfully built\n' }) + '\n');
+      return s;
+    };
+    mockDocker.modem = {
+      followProgress: (stream: NodeJS.ReadableStream, onFinished: (err: Error | null) => void) => {
+        stream.on('data', () => {});
+        stream.on('end', () => onFinished(null));
+      },
+    };
+
+    const caddy = new MockCaddyClient();
+    ctx = await buildApp({
+      config: {
+        nodeEnv: 'test',
+        dbPath: ':memory:',
+        projectsRoot: tmpRoot,
+        bootstrapAdminEmail: 'admin@test.local',
+        bootstrapAdminPassword: 'SuperStrongPassword!1',
+        caddyAdminUrl: 'http://caddy:2019',
+        preprodSoakSeconds: 0,
+        tcpTriggerEnabled: false,
+      },
+      docker: mockDocker as unknown as Docker,
+      caddy,
+      probeRunner: { probeHttp: async () => ({ ok: true, status: 200, body: 'OK' }) },
+      startBackgroundWorkers: false,
+    });
+
+    try {
+      await ctx.discovery.syncProjects();
+      const dep = await ctx.engine.triggerDeployment({
+        projectSlug: 'local-app',
+        imageRef: 'local-app:sha123',
+        triggeredBy: 'ci:test',
+        triggerChannel: 'https',
+      });
+
+      await new Promise((r) => setTimeout(r, 150));
+
+      expect(pullCalled).toBe(false);
+      expect(buildCalls).toEqual(['local-app:sha123']);
+      expect(ctx.engine.getDeployment(dep.id)!.status).toBe('awaiting_approval');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('fails fast without pulling from registry when buildFromWorkspace=true and build context is missing', async () => {
+    let pullCalled = false;
+    const mockDocker = createMockDocker() as unknown as Record<string, unknown>;
+    mockDocker.pull = async () => {
+      pullCalled = true;
+      throw new Error('Should not pull');
+    };
+    mockDocker.getImage = () => ({
+      inspect: async () => {
+        throw new Error('404 no such image');
+      },
+    });
+
+    ctx = await buildApp({
+      config: {
+        nodeEnv: 'test',
+        dbPath: ':memory:',
+        projectsRoot: '/nonexistent-dli-projects-root',
+        bootstrapAdminEmail: 'admin@test.local',
+        bootstrapAdminPassword: 'SuperStrongPassword!1',
+        caddyAdminUrl: 'http://caddy:2019',
+        preprodSoakSeconds: 0,
+        tcpTriggerEnabled: false,
+      },
+      docker: mockDocker as unknown as Docker,
+      caddy: new MockCaddyClient(),
+      probeRunner: { probeHttp: async () => ({ ok: true, status: 200, body: 'OK' }) },
+      startBackgroundWorkers: false,
+    });
+
+    const loginRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: 'admin@test.local', password: 'SuperStrongPassword!1' },
+    });
+    const adminCookie = extractCookie(loginRes.headers['set-cookie'], 'dli_access');
+
+    await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/projects',
+      headers: { cookie: adminCookie },
+      payload: {
+        slug: 'missing-ctx',
+        name: 'Missing Context App',
+        prodPort: 8081,
+        preprodPort: 9081,
+      },
+    });
+
+    const dep = await ctx.engine.triggerDeployment({
+      projectSlug: 'missing-ctx',
+      imageRef: 'missing-ctx:v1',
+      buildFromWorkspace: true,
+      triggeredBy: 'user:admin@test.local',
+      triggerChannel: 'ui',
+    });
+
+    await new Promise((r) => setTimeout(r, 150));
+
+    expect(pullCalled).toBe(false);
+    const updated = ctx.engine.getDeployment(dep.id)!;
+    expect(updated.status).toBe('failed');
+    expect(updated.error_message).toContain('Build context not found');
+  });
 });

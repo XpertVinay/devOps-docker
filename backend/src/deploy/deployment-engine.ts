@@ -322,6 +322,9 @@ export class DeploymentEngine extends EventEmitter {
           const stat = fs.statSync(full);
           pack.entry({ name: `${rel}/`, type: 'directory', mode: stat.mode });
           walk(full);
+        } else if (entry.isSymbolicLink()) {
+          const linkname = fs.readlinkSync(full);
+          pack.entry({ name: rel, type: 'symlink', linkname });
         } else if (entry.isFile()) {
           const stat = fs.statSync(full);
           const content = fs.readFileSync(full);
@@ -342,12 +345,48 @@ export class DeploymentEngine extends EventEmitter {
     return pack as unknown as NodeJS.ReadableStream;
   }
 
+  private resolveBuildContext(project: ProjectRow): string | null {
+    if (project.build_context && fs.existsSync(project.build_context)) {
+      return project.build_context;
+    }
+    const root = this.config.projectsRoot;
+    if (!root || !fs.existsSync(root)) return null;
+
+    const candidates: string[] = [];
+    if (project.build_context) {
+      candidates.push(path.join(root, path.basename(project.build_context)));
+    }
+    candidates.push(path.join(root, project.slug));
+
+    for (const candidate of candidates) {
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+
+    // Case-insensitive directory match under projectsRoot (e.g. slug 'crm-b2b-b2c' -> 'CRM-B2B-B2C')
+    try {
+      const targetSlug = project.slug.toLowerCase();
+      for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        if (entry.name.toLowerCase().replace(/[^a-z0-9]+/g, '-') === targetSlug) {
+          return path.join(root, entry.name);
+        }
+      }
+    } catch {
+      // Ignore unreadable root
+    }
+
+    return null;
+  }
+
   private async buildProjectImage(
     deploymentId: string,
     project: ProjectRow,
     imageRef: string,
+    resolvedContextDir?: string,
   ): Promise<void> {
-    const contextDir = project.build_context;
+    const contextDir = resolvedContextDir || this.resolveBuildContext(project);
     if (!contextDir || !fs.existsSync(contextDir)) {
       throw new Error(`Build context directory unavailable for '${project.slug}'`);
     }
@@ -409,8 +448,23 @@ export class DeploymentEngine extends EventEmitter {
     imageRef: string,
     buildFromWorkspace?: boolean,
   ): Promise<void> {
-    if (buildFromWorkspace && project.build_context && fs.existsSync(project.build_context)) {
-      await this.buildProjectImage(deploymentId, project, imageRef);
+    const localBuildContext = this.resolveBuildContext(project);
+
+    // Explicit local-build request: build on the server and never pull from a remote registry.
+    if (buildFromWorkspace === true) {
+      if (!localBuildContext) {
+        throw new Error(
+          `Build context not found for '${project.slug}' under ${this.config.projectsRoot}; cannot build on the server without pulling from registry.`,
+        );
+      }
+      await this.buildProjectImage(deploymentId, project, imageRef, localBuildContext);
+      return;
+    }
+
+    // When a local codebase build context is configured and the caller did not explicitly opt out,
+    // build on the fly on the server instead of pulling from a container registry.
+    if (buildFromWorkspace !== false && localBuildContext) {
+      await this.buildProjectImage(deploymentId, project, imageRef, localBuildContext);
       return;
     }
 
@@ -418,26 +472,17 @@ export class DeploymentEngine extends EventEmitter {
       await this.docker.getImage(imageRef).inspect();
       return;
     } catch {
-      // If project has a local build context and image isn't in a remote registry, try pull first then fallback to local build
       this.emitDeploymentEvent(deploymentId, 'preprod.pulling', {
         imageRef,
         message: `Pulling image ${imageRef}...`,
       });
-      try {
-        const stream = await this.docker.pull(imageRef);
-        await new Promise<void>((resolve, reject) => {
-          this.docker.modem.followProgress(stream, (err) => {
-            if (err) reject(err);
-            else resolve();
-          });
+      const stream = await this.docker.pull(imageRef);
+      await new Promise<void>((resolve, reject) => {
+        this.docker.modem.followProgress(stream, (err) => {
+          if (err) reject(err);
+          else resolve();
         });
-      } catch (pullErr) {
-        if (project.build_context && fs.existsSync(project.build_context)) {
-          await this.buildProjectImage(deploymentId, project, imageRef);
-          return;
-        }
-        throw pullErr;
-      }
+      });
     }
   }
 

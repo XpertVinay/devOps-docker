@@ -7,13 +7,18 @@ set -euo pipefail
 #   DLI_API_KEY_ID  e.g. dli_key_...
 #   DLI_API_SECRET  e.g. dli_sec_...
 #   PROJECT_SLUG    e.g. crm-web
-#   IMAGE_REF       e.g. ghcr.io/org/crm-web:sha-12345
+#   IMAGE_REF       e.g. crm-web:preprod
+#   BUILD_FROM_WORKSPACE  optional: "true" (default) to build locally from workspace instead of pulling from a registry
 
 DLI_URL="${DLI_URL:-http://localhost:3001}"
 GIT_SHA="${GIT_SHA:-$(git rev-parse --short HEAD 2>/dev/null || echo 'manual')}"
+BUILD_FROM_WORKSPACE="${BUILD_FROM_WORKSPACE:-true}"
+if [ "$BUILD_FROM_WORKSPACE" != "true" ]; then
+  BUILD_FROM_WORKSPACE="false"
+fi
 
-BODY=$(printf '{"projectSlug":"%s","imageRef":"%s","gitSha":"%s"}' \
-  "$PROJECT_SLUG" "$IMAGE_REF" "$GIT_SHA")
+BODY=$(printf '{"projectSlug":"%s","imageRef":"%s","gitSha":"%s","buildFromWorkspace":%s}' \
+  "$PROJECT_SLUG" "$IMAGE_REF" "$GIT_SHA" "$BUILD_FROM_WORKSPACE")
 
 TIMESTAMP=$(date +%s)
 NONCE=$(openssl rand -hex 16)

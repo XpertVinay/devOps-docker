@@ -17,6 +17,7 @@ interface TcpTriggerPayload {
   imageRef: string;
   gitSha?: string;
   smokeCmd?: string;
+  buildFromWorkspace?: boolean;
 }
 
 export class TcpTriggerServer {
@@ -66,6 +67,7 @@ export class TcpTriggerServer {
           imageRef: msg.imageRef,
           gitSha: msg.gitSha ?? null,
           smokeCmd: msg.smokeCmd ?? null,
+          ...(msg.buildFromWorkspace !== undefined ? { buildFromWorkspace: msg.buildFromWorkspace } : {}),
         });
 
         const auth = verifyHmacRequest(this.db, this.config.encryptionKey, {
@@ -93,6 +95,7 @@ export class TcpTriggerServer {
           imageRef: msg.imageRef,
           gitSha: msg.gitSha,
           smokeCmd: msg.smokeCmd,
+          buildFromWorkspace: msg.buildFromWorkspace,
           triggeredBy: auth.token.name,
           triggerChannel: 'tcp',
           ip: remoteAddress,

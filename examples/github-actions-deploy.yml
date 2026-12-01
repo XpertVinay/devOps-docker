@@ -10,20 +10,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build & push container image
+      - name: Build image locally from docker-compose.yml (no GHCR push/pull)
         run: |
-          IMAGE="ghcr.io/${{ github.repository }}:${{ github.sha }}"
-          docker build -t "$IMAGE" .
-          docker push "$IMAGE"
+          docker compose build
+          IMAGE="${{ vars.PROJECT_SLUG || 'crm-web' }}:${{ github.sha }}"
           echo "IMAGE_REF=$IMAGE" >> "$GITHUB_ENV"
 
-      - name: Trigger Preprod & stream SSE validation status
+      - name: Trigger Preprod local workspace build & stream SSE validation status
         env:
           DLI_URL: ${{ secrets.DLI_URL }}
           DLI_API_KEY_ID: ${{ secrets.DLI_API_KEY_ID }}
           DLI_API_SECRET: ${{ secrets.DLI_API_SECRET }}
-          PROJECT_SLUG: crm-web
+          PROJECT_SLUG: ${{ vars.PROJECT_SLUG || 'crm-web' }}
           GIT_SHA: ${{ github.sha }}
+          BUILD_FROM_WORKSPACE: "true"
         run: |
           chmod +x ./examples/ci-trigger.sh
           ./examples/ci-trigger.sh

@@ -406,9 +406,21 @@ export class ProjectDiscoveryService {
             .map((c) => c.Labels?.['com.docker.compose.project.working_dir'])
             .find(Boolean) || null;
 
-        // If the container's working dir is accessible on this host, inspect it first
-        if (workingDir && fs.existsSync(workingDir)) {
-          const fromDir = this.scanProjectDirectory(workingDir);
+        const mappedDir =
+          workingDir && fs.existsSync(workingDir)
+            ? workingDir
+            : workingDir &&
+                this.config.projectsRoot &&
+                fs.existsSync(path.join(this.config.projectsRoot, path.basename(workingDir)))
+              ? path.join(this.config.projectsRoot, path.basename(workingDir))
+              : this.config.projectsRoot &&
+                  fs.existsSync(path.join(this.config.projectsRoot, group))
+                ? path.join(this.config.projectsRoot, group)
+                : null;
+
+        // If the container's working dir (or its mapped /projects/<dir>) is accessible, inspect it first
+        if (mappedDir) {
+          const fromDir = this.scanProjectDirectory(mappedDir);
           if (fromDir) {
             discovered.push(fromDir);
             continue;

@@ -79,6 +79,9 @@ export function registerProjectRoutes(
           env: z.record(z.string()).default({}),
           volumes: z.array(z.string()).default([]),
           networkName: z.string().default('apps_proxy_net'),
+          buildContext: z.string().optional().nullable(),
+          buildDockerfile: z.string().optional().nullable(),
+          buildArgs: z.record(z.string()).default({}),
         })
         .parse(request.body);
 
@@ -90,8 +93,8 @@ export function registerProjectRoutes(
       const id = crypto.randomUUID();
       db.prepare(
         `INSERT INTO projects
-         (id, slug, name, prod_domain, preprod_domain, prod_port, preprod_port, container_port, healthcheck_path, smoke_cmd, env_json, volumes_json, network_name)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, slug, name, prod_domain, preprod_domain, prod_port, preprod_port, container_port, healthcheck_path, smoke_cmd, env_json, volumes_json, network_name, build_context, build_dockerfile, build_args_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         id,
         body.slug,
@@ -106,6 +109,9 @@ export function registerProjectRoutes(
         JSON.stringify(body.env),
         JSON.stringify(body.volumes),
         body.networkName,
+        body.buildContext || null,
+        body.buildDockerfile || null,
+        JSON.stringify(body.buildArgs),
       );
 
       writeAuditLog(db, {
