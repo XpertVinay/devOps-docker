@@ -262,4 +262,74 @@ describe('Auto Project Discovery & Initial Project Name Container Grouping', () 
     expect(row).toBeDefined();
     expect(row.build_context).toBe(repoDir);
   });
+
+  it('captures defaultImage from primary container for auto-docker projects without workspace context', async () => {
+    const mockDocker = {
+      listContainers: async () => [
+        {
+          Id: 'aaaa111111111111',
+          Names: ['/rag-pipe_db_1'],
+          Image: 'postgres:16-alpine',
+          ImageID: 'sha256:db',
+          State: 'running',
+          Status: 'Up 1 hour',
+          Created: 1700000000,
+          Ports: [{ PrivatePort: 5432, Type: 'tcp' }],
+          Labels: { 'com.docker.compose.project': 'rag-pipe' },
+          Mounts: [],
+          NetworkSettings: { Networks: {} },
+        },
+        {
+          Id: 'bbbb222222222222',
+          Names: ['/rag-pipe_api_1'],
+          Image: 'rag-pipe-api:local',
+          ImageID: 'sha256:api',
+          State: 'running',
+          Status: 'Up 1 hour',
+          Created: 1700000000,
+          Ports: [{ PrivatePort: 8000, PublicPort: 8087, Type: 'tcp' }],
+          Labels: {
+            'com.docker.compose.project': 'rag-pipe',
+            'com.docker.compose.project.working_dir': '/host-only/rag-pipe',
+          },
+          Mounts: [],
+          NetworkSettings: { Networks: {} },
+        },
+      ],
+    } as unknown as Docker;
+
+    ctx = await buildApp({
+      config: {
+        nodeEnv: 'test',
+        dbPath: ':memory:',
+        projectsRoot: '/nonexistent-projects-root',
+        bootstrapAdminEmail: 'admin@test.local',
+        bootstrapAdminPassword: 'SuperStrongPassword!1',
+        tcpTriggerEnabled: false,
+      },
+      docker: mockDocker,
+      startBackgroundWorkers: false,
+    });
+
+    const loginRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: 'admin@test.local', password: 'SuperStrongPassword!1' },
+    });
+    const cookie = extractCookie(loginRes.headers['set-cookie'], 'dli_access');
+
+    const projRes = await ctx.app.inject({
+      method: 'GET',
+      url: '/api/v1/projects',
+      headers: { cookie },
+    });
+    expect(projRes.statusCode).toBe(200);
+    const { projects } = projRes.json() as {
+      projects: Array<{ slug: string; defaultImage: string | null; buildContext: string | null }>;
+    };
+    const ragProj = projects.find((p) => p.slug === 'rag-pipe');
+    expect(ragProj).toBeDefined();
+    expect(ragProj!.buildContext).toBeNull();
+    expect(ragProj!.defaultImage).toBe('rag-pipe-api:local');
+  });
 });

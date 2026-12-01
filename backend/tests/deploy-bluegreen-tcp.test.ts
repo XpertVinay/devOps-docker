@@ -543,4 +543,70 @@ describe('Zero-Downtime Preprod -> Approval -> Prod & Quick Rollback + TCP/SSE',
     expect(updated.status).toBe('failed');
     expect(updated.error_message).toContain('Build context not found');
   });
+
+  it('uses discovered local defaultImage instead of pulling when placeholder imageRef is passed for auto-docker project', async () => {
+    let pullCalled = false;
+    const createdConfigs: Array<{ Image?: string }> = [];
+    const baseMock = createMockDocker(createdConfigs as Array<Record<string, unknown>>) as unknown as Record<
+      string,
+      unknown
+    >;
+    baseMock.listContainers = async () => [
+      {
+        Id: 'cccc333333333333',
+        Names: ['/rag-pipe-web-1'],
+        Image: 'rag-pipe-local:v1',
+        ImageID: 'sha256:rag',
+        State: 'running',
+        Status: 'Up 10 minutes',
+        Created: 1700000000,
+        Ports: [{ PrivatePort: 8000, PublicPort: 8084, Type: 'tcp' }],
+        Labels: { 'com.docker.compose.project': 'rag-pipe' },
+        Mounts: [],
+        NetworkSettings: { Networks: {} },
+      },
+    ];
+    baseMock.getImage = (ref: string) => ({
+      inspect: async () => {
+        if (ref === 'rag-pipe-local:v1') return { Id: 'sha256:rag' };
+        throw new Error(`404 no such image: ${ref}`);
+      },
+    });
+    baseMock.pull = async () => {
+      pullCalled = true;
+      throw new Error('Should not pull when default local image exists');
+    };
+
+    ctx = await buildApp({
+      config: {
+        nodeEnv: 'test',
+        dbPath: ':memory:',
+        projectsRoot: '/nonexistent-dli-projects-root',
+        bootstrapAdminEmail: 'admin@test.local',
+        bootstrapAdminPassword: 'SuperStrongPassword!1',
+        caddyAdminUrl: 'http://caddy:2019',
+        preprodSoakSeconds: 0,
+        tcpTriggerEnabled: false,
+      },
+      docker: baseMock as unknown as Docker,
+      caddy: new MockCaddyClient(),
+      probeRunner: { probeHttp: async () => ({ ok: true, status: 200, body: 'OK' }) },
+      startBackgroundWorkers: false,
+    });
+
+    await ctx.discovery.syncProjects();
+    const dep = await ctx.engine.triggerDeployment({
+      projectSlug: 'rag-pipe',
+      imageRef: 'rag-pipe:preprod',
+      buildFromWorkspace: false,
+      triggeredBy: 'user:admin@test.local',
+      triggerChannel: 'ui',
+    });
+
+    await new Promise((r) => setTimeout(r, 150));
+
+    expect(pullCalled).toBe(false);
+    expect(createdConfigs[0]?.Image).toBe('rag-pipe-local:v1');
+    expect(ctx.engine.getDeployment(dep.id)!.status).toBe('awaiting_approval');
+  });
 });

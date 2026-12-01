@@ -40,6 +40,23 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
   const [totpCode, setTotpCode] = useState('');
   const [approvingId, setApprovingId] = useState<string | null>(null);
 
+  const defaultTriggerValues = (proj?: ProjectItem) => {
+    if (!proj) {
+      return {
+        projectSlug: '',
+        imageRef: 'nginx:alpine',
+        buildFromWorkspace: false,
+      };
+    }
+    return {
+      projectSlug: proj.slug,
+      imageRef: proj.buildContext
+        ? `${proj.slug}:preprod`
+        : proj.defaultImage || `${proj.slug}:latest`,
+      buildFromWorkspace: Boolean(proj.buildContext),
+    };
+  };
+
   // Trigger Deploy Modal
   const [showTrigger, setShowTrigger] = useState(false);
   const [triggerForm, setTriggerForm] = useState({
@@ -49,6 +66,8 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
     smokeCmd: '',
     buildFromWorkspace: true,
   });
+
+  const selectedProject = projects.find((p) => p.slug === triggerForm.projectSlug);
 
   // Live SSE Event Drawer
   const [selectedDepId, setSelectedDepId] = useState<string | null>(null);
@@ -219,7 +238,12 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
           </button>
           {canTrigger && projects.length > 0 && (
             <button
-              onClick={() => setShowTrigger(true)}
+              onClick={() => {
+                const targetProj =
+                  projects.find((p) => p.slug === triggerForm.projectSlug) || projects[0];
+                setTriggerForm((f) => ({ ...f, ...defaultTriggerValues(targetProj) }));
+                setShowTrigger(true);
+              }}
               className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 px-3 py-1.5 text-xs font-semibold text-slate-950 cursor-pointer"
             >
               <Rocket className="h-3.5 w-3.5" />
@@ -396,9 +420,7 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
                       onClick={() => {
                         setTriggerForm((f) => ({
                           ...f,
-                          projectSlug: p.slug,
-                          imageRef: `${p.slug}:preprod`,
-                          buildFromWorkspace: Boolean(p.buildContext),
+                          ...defaultTriggerValues(p),
                         }));
                         setShowTrigger(true);
                       }}
@@ -504,7 +526,14 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
                 <select
                   required
                   value={triggerForm.projectSlug}
-                  onChange={(e) => setTriggerForm({ ...triggerForm, projectSlug: e.target.value })}
+                  onChange={(e) => {
+                    const nextProj = projects.find((p) => p.slug === e.target.value);
+                    setTriggerForm((f) => ({
+                      ...f,
+                      ...defaultTriggerValues(nextProj),
+                      projectSlug: e.target.value,
+                    }));
+                  }}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
                 >
                   {projects.map((p) => (
@@ -531,10 +560,17 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white font-mono"
                 />
               </div>
-              <label className="flex items-center gap-2 text-slate-300 cursor-pointer pt-1">
+              <label
+                className={`flex items-center gap-2 pt-1 ${
+                  selectedProject?.buildContext
+                    ? 'text-slate-300 cursor-pointer'
+                    : 'text-slate-500 cursor-not-allowed'
+                }`}
+              >
                 <input
                   type="checkbox"
-                  checked={triggerForm.buildFromWorkspace}
+                  disabled={!selectedProject?.buildContext}
+                  checked={Boolean(selectedProject?.buildContext) && triggerForm.buildFromWorkspace}
                   onChange={(e) =>
                     setTriggerForm({ ...triggerForm, buildFromWorkspace: e.target.checked })
                   }
@@ -542,6 +578,16 @@ export function DeploymentsPage({ role, totpEnabled }: Props) {
                 />
                 Build image from project Dockerfile / docker-compose.yml
               </label>
+              {!selectedProject?.buildContext && selectedProject && (
+                <p className="text-[11px] text-amber-300/90 bg-amber-500/10 border border-amber-500/30 rounded-lg px-2.5 py-1.5">
+                  No workspace Dockerfile/compose found under <code>PROJECTS_ROOT</code> for{' '}
+                  <code>{selectedProject.slug}</code>. Uses local or registry image
+                  {selectedProject.defaultImage
+                    ? ` (detected: ${selectedProject.defaultImage})`
+                    : ''}
+                  .
+                </p>
+              )}
             </div>
             <button
               type="submit"

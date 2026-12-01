@@ -45,6 +45,7 @@ export interface ProjectRow {
   build_context?: string | null;
   build_dockerfile?: string | null;
   build_args_json?: string;
+  default_image?: string | null;
 }
 
 export interface DeploymentRow {
@@ -447,7 +448,7 @@ export class DeploymentEngine extends EventEmitter {
     project: ProjectRow,
     imageRef: string,
     buildFromWorkspace?: boolean,
-  ): Promise<void> {
+  ): Promise<string> {
     const localBuildContext = this.resolveBuildContext(project);
 
     // Explicit local-build request: build on the server and never pull from a remote registry.
@@ -458,31 +459,58 @@ export class DeploymentEngine extends EventEmitter {
         );
       }
       await this.buildProjectImage(deploymentId, project, imageRef, localBuildContext);
-      return;
+      return imageRef;
     }
 
     // When a local codebase build context is configured and the caller did not explicitly opt out,
     // build on the fly on the server instead of pulling from a container registry.
     if (buildFromWorkspace !== false && localBuildContext) {
       await this.buildProjectImage(deploymentId, project, imageRef, localBuildContext);
-      return;
+      return imageRef;
     }
 
     try {
       await this.docker.getImage(imageRef).inspect();
-      return;
+      return imageRef;
     } catch {
+      // If caller left the bare slug or placeholder ':preprod' tag on a Docker-only project,
+      // check whether the project's discovered container image already exists locally.
+      const isPlaceholderRef =
+        imageRef === project.slug || imageRef === `${project.slug}:preprod`;
+      if (isPlaceholderRef && project.default_image && project.default_image !== imageRef) {
+        try {
+          await this.docker.getImage(project.default_image).inspect();
+          return project.default_image;
+        } catch {
+          // Continue to registry pull attempt
+        }
+      }
+
       this.emitDeploymentEvent(deploymentId, 'preprod.pulling', {
         imageRef,
         message: `Pulling image ${imageRef}...`,
       });
-      const stream = await this.docker.pull(imageRef);
-      await new Promise<void>((resolve, reject) => {
-        this.docker.modem.followProgress(stream, (err) => {
-          if (err) reject(err);
-          else resolve();
+      try {
+        const stream = await this.docker.pull(imageRef);
+        await new Promise<void>((resolve, reject) => {
+          this.docker.modem.followProgress(stream, (err) => {
+            if (err) reject(err);
+            else resolve();
+          });
         });
-      });
+        return imageRef;
+      } catch (err) {
+        const pullErr = err instanceof Error ? err.message : 'Image pull failed';
+        if (!localBuildContext) {
+          const hint = project.default_image
+            ? ` Detected container image: '${project.default_image}'.`
+            : '';
+          throw new Error(
+            `${pullErr} — No workspace Dockerfile/docker-compose.yml was found for '${project.slug}' under ${this.config.projectsRoot}, and '${imageRef}' is not present locally.${hint} Specify an existing local/registry image or mount the project directory under PROJECTS_HOST_PATH.`,
+          );
+        }
+        throw err;
+      }
     }
   }
 
@@ -513,13 +541,18 @@ export class DeploymentEngine extends EventEmitter {
 
     try {
       await this.ensureNetwork(project.network_name);
-      await this.ensureImage(deploymentId, project, imageRef, buildFromWorkspace);
+      const effectiveImageRef = await this.ensureImage(
+        deploymentId,
+        project,
+        imageRef,
+        buildFromWorkspace,
+      );
 
       this.updateStatus(deploymentId, 'preprod_starting');
       this.emitDeploymentEvent(deploymentId, 'preprod.starting', {
         containerName,
         targetSlot,
-        imageRef,
+        imageRef: effectiveImageRef,
       });
 
       // Remove any stale container occupying the target slot
@@ -543,7 +576,7 @@ export class DeploymentEngine extends EventEmitter {
 
       const container = await this.docker.createContainer({
         name: containerName,
-        Image: imageRef,
+        Image: effectiveImageRef,
         Env: envList,
         Labels: {
           'dli.managed': 'true',
@@ -641,7 +674,7 @@ export class DeploymentEngine extends EventEmitter {
       if (smokeCmd) {
         testSummary = await this.runSmokeContainer(
           deploymentId,
-          imageRef,
+          effectiveImageRef,
           smokeCmd,
           project.network_name,
           containerName,

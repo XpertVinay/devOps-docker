@@ -26,6 +26,22 @@ export interface DiscoveredProject {
   buildContext: string | null;
   buildDockerfile: string | null;
   buildArgs: Record<string, string>;
+  defaultImage: string | null;
+}
+
+const INFRA_IMAGE_PATTERN = /^(mysql|postgres|mariadb|redis|mongo|memcached|rabbitmq|phpmyadmin|adminer|mailhog|minio|qdrant|chromadb|weaviate|milvus|elasticsearch|opensearch)(:|$|\/)/i;
+
+function pickPrimaryDockerContainer(
+  containers: Docker.ContainerInfo[],
+): Docker.ContainerInfo | undefined {
+  const nonInfraWithPort = containers.find(
+    (c) => (c.Ports || []).some((p) => p.PrivatePort) && !INFRA_IMAGE_PATTERN.test(c.Image || ''),
+  );
+  if (nonInfraWithPort) return nonInfraWithPort;
+  const withPort = containers.find((c) => (c.Ports || []).some((p) => p.PrivatePort));
+  if (withPort) return withPort;
+  const nonInfra = containers.find((c) => !INFRA_IMAGE_PATTERN.test(c.Image || ''));
+  return nonInfra || containers[0];
 }
 
 export function extractProjectGroup(
@@ -208,6 +224,7 @@ export class ProjectDiscoveryService {
     let buildContext: string | null = fs.existsSync(path.join(dirPath, 'Dockerfile')) ? dirPath : null;
     let buildDockerfile: string | null = fs.existsSync(path.join(dirPath, 'Dockerfile')) ? 'Dockerfile' : null;
     const buildArgs: Record<string, string> = {};
+    let defaultImage: string | null = null;
 
     // 1. Parse Dockerfile if present
     const dfInfo = parseDockerfile(path.join(dirPath, 'Dockerfile'));
@@ -252,6 +269,9 @@ export class ProjectDiscoveryService {
           const primary = pickPrimaryService(parsed.services);
           if (primary) {
             const [, svc] = primary;
+            if (typeof svc.image === 'string' && svc.image.trim()) {
+              defaultImage = interpolateEnv(svc.image.trim(), envVars);
+            }
             if (svc.build) {
               if (typeof svc.build === 'string') {
                 buildContext = path.resolve(dirPath, svc.build);
@@ -363,6 +383,7 @@ export class ProjectDiscoveryService {
       buildContext,
       buildDockerfile,
       buildArgs,
+      defaultImage: defaultImage || (buildContext ? `${slug}:preprod` : null),
     };
   }
 
@@ -427,8 +448,8 @@ export class ProjectDiscoveryService {
           }
         }
 
-        const withPort = groupContainers.find((c) => (c.Ports || []).some((p) => p.PrivatePort));
-        const firstPort = withPort?.Ports?.find((p) => p.PrivatePort);
+        const primaryContainer = pickPrimaryDockerContainer(groupContainers);
+        const firstPort = primaryContainer?.Ports?.find((p) => p.PrivatePort);
 
         discovered.push({
           slug: slugify(group),
@@ -449,6 +470,7 @@ export class ProjectDiscoveryService {
           buildContext: workingDir && fs.existsSync(workingDir) ? workingDir : null,
           buildDockerfile: workingDir && fs.existsSync(path.join(workingDir, 'Dockerfile')) ? 'Dockerfile' : null,
           buildArgs: {},
+          defaultImage: primaryContainer?.Image || null,
         });
       }
       return discovered;
@@ -522,7 +544,7 @@ export class ProjectDiscoveryService {
               `UPDATE projects
                SET name = ?, prod_port = ?, container_port = ?, healthcheck_path = ?, smoke_cmd = COALESCE(?, smoke_cmd),
                    env_json = ?, source = ?, config_path = ?, detected_files_json = ?, auto_detected = 1,
-                   build_context = ?, build_dockerfile = ?, build_args_json = ?,
+                   build_context = ?, build_dockerfile = ?, build_args_json = ?, default_image = ?,
                    updated_at = datetime('now')
                WHERE id = ?`,
             )
@@ -539,6 +561,7 @@ export class ProjectDiscoveryService {
               proj.buildContext,
               proj.buildDockerfile,
               JSON.stringify(proj.buildArgs),
+              proj.defaultImage,
               existing.id,
             );
         }
@@ -559,8 +582,8 @@ export class ProjectDiscoveryService {
            (id, slug, name, prod_domain, preprod_domain, prod_port, preprod_port, container_port,
             healthcheck_path, smoke_cmd, env_json, volumes_json, network_name,
             source, config_path, detected_files_json, auto_detected,
-            build_context, build_dockerfile, build_args_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+            build_context, build_dockerfile, build_args_json, default_image)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
         )
         .run(
           crypto.randomUUID(),
@@ -582,6 +605,7 @@ export class ProjectDiscoveryService {
           proj.buildContext,
           proj.buildDockerfile,
           JSON.stringify(proj.buildArgs),
+          proj.defaultImage,
         );
     }
   }

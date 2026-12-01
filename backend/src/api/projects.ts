@@ -31,6 +31,7 @@ function mapProjectRow(p: Record<string, unknown>) {
     autoDetected: Boolean(p.auto_detected),
     buildContext: p.build_context || null,
     buildDockerfile: p.build_dockerfile || null,
+    defaultImage: p.default_image || null,
     createdAt: p.created_at,
   };
 }

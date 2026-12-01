@@ -86,6 +86,7 @@ export interface ProjectItem {
   autoDetected?: boolean;
   buildContext?: string | null;
   buildDockerfile?: string | null;
+  defaultImage?: string | null;
 }
 
 export interface DeploymentItem {

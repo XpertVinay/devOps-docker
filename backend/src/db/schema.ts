@@ -73,6 +73,7 @@ const MIGRATIONS: string[] = [
     build_context TEXT,
     build_dockerfile TEXT,
     build_args_json TEXT NOT NULL DEFAULT '{}',
+    default_image TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
@@ -219,6 +220,9 @@ export function initDatabase(dbPath: string): DbInstance {
   }
   if (!colNames.has('build_args_json')) {
     db.exec(`ALTER TABLE projects ADD COLUMN build_args_json TEXT NOT NULL DEFAULT '{}'`);
+  }
+  if (!colNames.has('default_image')) {
+    db.exec(`ALTER TABLE projects ADD COLUMN default_image TEXT`);
   }
 
   return db;
